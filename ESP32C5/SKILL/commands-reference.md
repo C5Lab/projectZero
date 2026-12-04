@@ -18,14 +18,16 @@ Commands are sent over UART as plain text terminated with `\r\n`. Responses are 
 ```
 "1","AX3","","C4:2B:44:12:29:20","112","WPA2/WPA3 Mixed","-59","5GHz"
 "2","BRW","","64:7C:34:41:8F:EC","7","WPA/WPA2 Mixed","-72","2.4GHz"
+"3","moja ""specjalna"" siec","Acme, ""Labs""","AA:BB:CC:DD:EE:FF","6","WPA2","-40","2.4GHz"
 Scan results printed.
 ```
-- **CSV fields**: `"index","SSID","(empty)","BSSID","channel","security","RSSI","band"`
-- **Notes**: Wardrive must be stopped first. Results are auto-printed; wait for `"Scan results printed"`.
+- **CSV fields**: `"index","SSID","vendor","BSSID","channel","security","RSSI","band"`
+- **SSID and vendor escaping**: SSID and vendor are always enclosed in exactly one pair of double quotes. Each `"` inside those fields is emitted as `""` (RFC 4180). A comma, CR, or LF stays inside that pair. A plain SSID or vendor name is copied unchanged between its one pair of quotes. Example: SSID `moja "specjalna" siec` is the field `"moja ""specjalna"" siec"` (line 3 above; the vendor field there is `Acme, "Labs"`). Parsers must treat `""` as one embedded `"` and keep reading until the field's closing quote.
+- **Notes**: Wardrive must be stopped first. Results are auto-printed; wait for `"Scan results printed"`. The third field is empty when vendor lookup is off.
 
 ### `show_scan_results`
 - **Syntax**: `show_scan_results`
-- **Description**: Prints results from last `scan_networks`. Same CSV format as above.
+- **Description**: Prints results from last `scan_networks`. Same CSV format as above, including the SSID and vendor `""` escaping rule.
 - **Completion marker**: `"Scan results printed"`
 
 ### `inspect_network`
@@ -204,7 +206,7 @@ Target BSSID[0]: AX3_2.4, BSSID: C4:2B:44:12:29:1C, Channel: 1
 
 ### `start_handshake`
 - **Syntax**: `start_handshake`
-- **Description**: Captures WPA handshakes. With selection = targeted; without = scans every 5 min and attacks all.
+- **Description**: Captures WPA handshakes and PMKIDs. With selection = targeted; without = automatic sniffer/D-UCB mode. For every AP it first performs two clientless STA auth/association PMKID attempts; only afterwards may it deauthenticate discovered clients. PMKID in EAPOL-Key or association/reassociation RSN is saved independently to `/sdcard/lab/handshakes/{SSID}_{MAC_suffix}_{timestamp}_pmkid.pcap`; capture continues toward a complete handshake. Target selection and `white.txt` apply to both kinds of capture.
 - **Success markers** (monitor continuously):
 ```
 HANDSHAKE IS COMPLETE AND VALID
@@ -216,6 +218,7 @@ Handshake #1 captured!
   - `strstr("HANDSHAKE IS COMPLETE AND VALID")` -- handshake validated
   - `strstr("PCAP saved:")` -- file saved, extract path after `/sdcard/`
   - `strstr("handshake saved for SSID:")` -- extract SSID after `"SSID: "`
+  - `strstr("PMKID saved:")` -- separate PMKID PCAP committed; does not indicate a complete handshake
 - **Stop**: Send `stop`.
 
 ### `save_handshake`
@@ -1059,15 +1062,34 @@ ADDR      ROLE         PKTS  RSSI  LAST
 - **Completion marker**: `"[ZIG] END"`.
 
 ### `deauth_detector`
-- **Syntax**: `deauth_detector` or `deauth_detector [index1 index2 ...]`
-- **Description**: Detects deauth frames. No args = all channels; with indices = selected channels.
+- **Syntax**: `deauth_detector`, `deauth_detector [index1 index2 ...]`, or `deauth_detector --only <index1> [index2 ...]`
+- **Description**: Observes deauth frames and CSA/ECSA channel-switch announcements. No args = scan then hop all channels; bare indices = channels from selected networks, with events from any BSSID on those channels. `--only` = filter both deauth and CSA events to the exact BSSIDs at the given 1-based indices from the current completed scan cache, hopping their distinct scan channels. Run `scan_networks` immediately before selection because another scan can replace that cache; short `[DETECTOR_WATCH]` startup lines confirm each captured BSSID, SSID and channel. A missing/in-progress/failed scan or any invalid index rejects the whole command. Select each AP index when several APs share an SSID. The target snapshot and scan channels are fixed for the run; rescan and restart if an AP changes channel. BSSID values in received frames can be spoofed. CSA reception adds no countermeasure TX. Actual coverage depends on current band/connection/regulatory state; tuning failures are reported.
 - **Continuous output**:
 ```
 [DEAUTH] CH: 6 | AP: MyNetwork (AA:BB:CC:DD:EE:FF) | RSSI: -45
 [DEAUTH] CH: 1 | AP: AX3_2.4 (30:AA:E4:3C:3F:64) | RSSI: -72
 ```
 - **Parse fields**: `CH:` (int), `AP:` (string until `(`), BSSID (inside parens), `RSSI:` (int).
+- Legacy `CH` uses actual C5 receive metadata; line syntax/order is unchanged.
+- **Additional CSA output** (separate from legacy deauth):
+```
+[CSA] RX: 6 | TO: 36 | BSSID: AA:BB:CC:DD:EE:FF | TX: 02:11:22:33:44:55 | RSSI: -51 | VIA: beacon | COUNT: 3 | MODE: 1 | CLASS: - | SSID: Example
+```
+- `RX` comes from C5 receive metadata; `TO`/`COUNT`/`MODE`/numeric ECSA `CLASS` are raw advertised bytes. Plain CSA uses `CLASS: -`. `BSSID` is Address 3; `TX` is claimed Address 2, not authenticated identity. `VIA` is `beacon`, `probe`, or `action`. SSID is printable, at most 32 bytes, replaces controls/non-ASCII/`|` with `?`, and uses `<Unknown>` when absent/empty.
+- Supports IE 37/60 in complete beacon/probe-response frames, spectrum CSA Action 0/4 and public ECSA Action 4/4. Malformed/conflicting/truncated/error/encrypted/fragmented/HT-Control observations are ignored. Positive complete C5 `dump_len` required.
+- Repeats for the same BSSID/TX/RX/target/mode/class are limited to once per two seconds; countdown/RSSI/source subtype do not defeat this limit. First announcements for up to 16 distinct keys can be emitted per two-second window. Capacity/queue losses have separate notices; stop/restart resets pending state. A CSA is an observation and may describe a legitimate AP/DFS channel change.
 - **Stop**: Send `stop`.
+
+### `deauth_detector_v2`
+- **Syntax**: `deauth_detector_v2 [trace]`, `deauth_detector_v2 <index1> [index2 ...] [trace]`, or `deauth_detector_v2 --only <index1> [index2 ...] [trace]`. Examples: `deauth_detector_v2 trace`, `deauth_detector_v2 1 3 trace`, `deauth_detector_v2 --only 1 3 trace`.
+- **Description**: Uses the legacy command's startup scan, channel selection, `--only` BSSID filter, CSA/ECSA output, and `stop` behavior, but emits detailed DEAUTH records. After a successful start, `[DETECTOR_INFO] format=deauth_v2` precedes the first new event. One accepted frame produces one `[DEAUTH_V2]` record and no parallel `[DEAUTH]` line.
+- **Trace**: With the trailing literal `trace` argument, a successful start emits `[DETECTOR_TRACE] armed` after the V2 format marker. The first queued DEAUTH accepted by the current selection emits `[DETECTOR_TRACE] confirming_bssid=<bssid> first_channel=<ch> window_ms=1000` and begins a one-second confirmation for that claimed BSSID. Confirmation samples receive channels within ±2 on 2.4 GHz, or the previous/current/next entries in the detector's 5 GHz list. It chooses the greatest frame count, then strongest average RSSI; an exact tie prefers the BSSID's startup scan-cache channel and then its first receive channel. Other BSSIDs are still printed but do not affect the score. `[DETECTOR_TRACE] locked_channel=<ch>` can therefore follow several V2 records and stops detector-initiated hopping. Selected-channel forms may temporarily sample nearby channels, while `--only` keeps its BSSID filter. CSA/ECSA, short frames, filtered frames, and advertised CSA `TO` never start or score confirmation. Queue losses can bias the sample. A spoofed DEAUTH can start confirmation. A failed final tune emits a rate-limited `[DETECTOR_TRACE] lock_failed_channel=<ch> error=<name>`, resumes hopping, and permits a later confirmation. While locked, only an accepted DEAUTH claiming the confirmed BSSID refreshes the idle deadline. After 20 seconds without one, `[DETECTOR_TRACE] released_channel=<ch> reason=idle idle_ms=20000` followed by `[DETECTOR_TRACE] armed` resumes hopping and allows a new confirmation. Other BSSIDs and CSA/ECSA do not refresh the deadline; queue loss can cause an early release. `stop` clears confirmation, the deadline, and any lock. A connected Wi-Fi mode can still control the physical radio channel, so residency is not guaranteed. The observation does not establish an attack, prove that it ended, or prove a client disconnected.
+- **Continuous output**:
+```
+[DEAUTH_V2] CH: 2 | BSSID: D8:CF:61:5D:41:10 | TX: AA:BB:CC:DD:EE:FF | DA: FF:FF:FF:FF:FF:FF | RSSI: -40 | REASON: 7 | SSID: Example
+```
+- **Parse fields**: `CH` and `RSSI` come from receive metadata; `BSSID`, `TX`, and `DA` are frame Addresses 3, 2, and 1. `TX` is only a claimed transmitter. `DA` can be broadcast. `REASON` is the 16-bit reason code, or `-` when a protected unicast frame's body is encrypted. `SSID` comes from the BSSID-matched scan snapshot, never the DEAUTH frame. It is the last field, limited to 32 characters with controls, ANSI sequences, `|`, and malformed UTF-8 removed; the whole record is limited to 256 bytes. Queue overflow can drop observations.
+- **Stop**: Send `stop`. Detector monitoring sends no countermeasure frames or active defense; the no-argument startup scan can send probe requests. The legacy `deauth_detector` command and its output remain unchanged.
 
 ### `start_ap_locator`
 - **Syntax**: `start_ap_locator`

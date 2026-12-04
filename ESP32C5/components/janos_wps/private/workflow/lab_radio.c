@@ -24,8 +24,32 @@ void lab_radio_init(lab_radio_t *radio, lab_platform_t *platform,
 static bool restored_exactly(lab_radio_t *radio)
 {
     uint8_t readback[STA_MAC_SIZE] = {0};
-    return lab_platform_read_sta_mac(radio->platform, readback) == LAB_PLATFORM_OK &&
-           memcmp(readback, radio->effective_boot_mac, STA_MAC_SIZE) == 0;
+    lab_platform_status_t status = lab_platform_read_sta_mac(radio->platform, readback);
+    if (status != LAB_PLATFORM_OK) {
+        radio->cleanup_diag = (lab_radio_cleanup_diag_t){
+            .step = "boot_mac_readback", .error_domain = "platform",
+            .error = status,
+        };
+        return false;
+    }
+    if (memcmp(readback, radio->effective_boot_mac, STA_MAC_SIZE) != 0) {
+        radio->cleanup_diag = (lab_radio_cleanup_diag_t){
+            .step = "boot_mac_mismatch", .error_domain = "none",
+        };
+        return false;
+    }
+    return true;
+}
+
+static void record_transport_failure(lab_radio_t *radio)
+{
+    radio->cleanup_diag = (lab_radio_cleanup_diag_t){
+        .step = radio->transport.cleanup_step ?
+            radio->transport.cleanup_step : "transport_pending",
+        .detail = radio->transport.cleanup_detail,
+        .error_domain = radio->transport.cleanup_step ? "esp" : "none",
+        .error = radio->transport.cleanup_error,
+    };
 }
 
 static void release_scratch(lab_radio_t *radio)
@@ -50,6 +74,8 @@ bool lab_radio_acquire(lab_radio_t *radio,
     radio->owner_token = token;
     radio->phase = LAB_RADIO_PREPARING;
     radio->cancel_requested = false;
+    radio->terminal_wiped = false;
+    radio->cleanup_diag = (lab_radio_cleanup_diag_t){0};
     atomic_store_explicit(&radio->callback_token, token, memory_order_release);
     atomic_store_explicit(&radio->callbacks_open, false, memory_order_release);
 
@@ -67,6 +93,7 @@ bool lab_radio_acquire(lab_radio_t *radio,
 failed:
     atomic_store_explicit(&radio->callbacks_open, false, memory_order_release);
     bool cleanup_ok = !wps_transport_cleanup_pending(&radio->transport);
+    if (!cleanup_ok) record_transport_failure(radio);
     if (cleanup_ok) cleanup_ok = restored_exactly(radio);
     if (cleanup_ok) {
         release_scratch(radio);
@@ -117,11 +144,15 @@ lab_radio_result_t lab_radio_release(lab_radio_t *radio, int workflow_result)
         .cleanup_ok = false,
         .quarantined = true,
     };
-    if (!radio || radio->owner_token == 0) return result;
+    if (!radio || radio->owner_token == 0 || radio->terminal_wiped)
+        return result;
 
     atomic_store_explicit(&radio->callbacks_open, false, memory_order_release);
+    radio->cleanup_diag = (lab_radio_cleanup_diag_t){0};
     bool cleanup_ok = wps_transport_cancel(&radio->transport);
+    if (!cleanup_ok) record_transport_failure(radio);
     if (cleanup_ok) cleanup_ok = !wps_transport_cleanup_pending(&radio->transport);
+    if (!cleanup_ok && !radio->cleanup_diag.step) record_transport_failure(radio);
     if (cleanup_ok) cleanup_ok = restored_exactly(radio);
     if (!cleanup_ok) {
         radio->phase = LAB_RADIO_QUARANTINED;
@@ -141,6 +172,34 @@ lab_radio_result_t lab_radio_release(lab_radio_t *radio, int workflow_result)
 bool lab_radio_is_quarantined(const lab_radio_t *radio)
 {
     return radio && radio->phase == LAB_RADIO_QUARANTINED;
+}
+
+bool lab_radio_terminal_wipe(lab_radio_t *radio,
+                             void (*transport_reset)(void *context))
+{
+    if (!radio || !transport_reset || radio->transport.active ||
+        atomic_load_explicit(&radio->callbacks_open, memory_order_acquire))
+        return false;
+    if (radio->phase == LAB_RADIO_IDLE) {
+        if (radio->owner_token != 0 || radio->scratch != NULL ||
+            radio->scratch_size != 0 || radio->cancel_requested ||
+            atomic_load_explicit(&radio->callback_token, memory_order_acquire) != 0 ||
+            wps_transport_cleanup_pending(&radio->transport))
+            return false;
+    } else if (radio->phase == LAB_RADIO_QUARANTINED) {
+        if ((radio->scratch == NULL) != (radio->scratch_size == 0U))
+            return false;
+    } else {
+        return false;
+    }
+    if (radio->terminal_wiped) return true;
+    if (!radio->transport.context) return false;
+    volatile unsigned char *bytes = radio->scratch;
+    for (size_t index = 0; index < radio->scratch_size; index++)
+        bytes[index] = 0;
+    transport_reset(radio->transport.context);
+    radio->terminal_wiped = true;
+    return true;
 }
 
 void lab_radio_quarantine(lab_radio_t *radio)

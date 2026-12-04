@@ -16,6 +16,7 @@
 #include "janos_wps_service.h"
 #include "janos_wps_transport.h"
 #include "janos_wps_wire.h"
+#include "private/janos_wps_download_wait.h"
 #include "private/janos_wps_worker_state.h"
 #include "private/workflow/lab_command.h"
 #include "private/workflow/lab_platform.h"
@@ -354,18 +355,16 @@ int janos_wps_command(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "stop") == 0) {
         runtime_stop_attempt_t attempt = runtime_stop_attempt(5000U);
-        /* A worker which already crossed the commit gate owns completion.
-         * Waiting for it is still required for safe global teardown, but the
-         * CLI must not claim that this late stop caused the completion. */
-        bool stopped_by_request = attempt.cancellation_accepted &&
-                                  attempt.joined;
+        /* Report the worker's actual quiescence.  A late stop need not have
+         * caused completion, but "stopped" must never precede the worker's
+         * terminal output and epilogue. */
         janos_wps_service_phase_t response_phase =
             !attempt.cancellation_accepted &&
             attempt.decision_phase != JANOS_WPS_SERVICE_IDLE &&
             attempt.final_phase != JANOS_WPS_SERVICE_QUARANTINED
                 ? attempt.decision_phase : attempt.final_phase;
         char response[160] = {0};
-        int result = janos_wps_stop_response(stopped_by_request,
+        int result = janos_wps_stop_response(attempt.joined,
                                              response_phase,
                                              response, sizeof(response));
         if (response[0] != '\0') printf("%s\n", response);
@@ -551,6 +550,55 @@ static runtime_stop_attempt_t runtime_stop_attempt(uint32_t timeout_ms)
 bool janos_wps_runtime_stop(uint32_t timeout_ms)
 {
     return runtime_stop_attempt(timeout_ms).joined;
+}
+
+static bool download_read_state(void *context,
+                                janos_wps_download_state_t *output)
+{
+    runtime_t *state = context;
+    if (!state || !state->initialized || !output) return false;
+    janos_wps_service_status_t status =
+        janos_wps_service_status(&state->service);
+    *output = (janos_wps_download_state_t){
+        .service_quarantined =
+            status.phase == JANOS_WPS_SERVICE_QUARANTINED,
+        .worker_active = janos_wps_worker_state_active(&state->worker_state),
+        .service_generation = status.generation,
+        .lease = status.lease,
+    };
+    return true;
+}
+
+static void download_delay(void *context, uint32_t milliseconds)
+{
+    (void)context;
+    vTaskDelay(pdMS_TO_TICKS(milliseconds));
+}
+
+bool janos_wps_runtime_wait_quarantined_download(uint32_t timeout_ms)
+{
+    if (!runtime.initialized) return false;
+    const janos_wps_download_wait_ops_t ops = {
+        .context = &runtime,
+        .read_state = download_read_state,
+        .now_ms = platform_now,
+        .delay_ms = download_delay,
+    };
+    return janos_wps_download_wait(&ops, timeout_ms);
+}
+
+static void terminal_transport_reset(void *context)
+{
+    janos_wps_transport_reset((janos_wps_transport_context_t *)context);
+}
+
+bool janos_wps_runtime_terminal_wipe_quarantined(void)
+{
+    janos_wps_download_state_t state = {0};
+    if (!download_read_state(&runtime, &state) ||
+        !janos_wps_download_ready(&state))
+        return false;
+    return lab_radio_terminal_wipe(&runtime.radio, terminal_transport_reset);
 }
 
 bool janos_wps_runtime_busy(void)
