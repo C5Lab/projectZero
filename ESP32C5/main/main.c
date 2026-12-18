@@ -104,6 +104,7 @@
 
 #include "attack_handshake.h"
 #include "gps_config.h"
+#include "gps_nmea.h"
 #include "handshake_tx_telemetry.h"
 #include "handshake_ducb_guard.h"
 #include "bssid_protection.h"
@@ -1325,6 +1326,7 @@ static const wifi_promiscuous_filter_t sniffer_filter = {
 
 // Wardrive buffers (static to avoid stack overflow)
 static char wardrive_gps_buffer[GPS_BUF_SIZE];
+static gps_nmea_stream_t wardrive_gps_stream;
 static wifi_ap_record_t *wardrive_scan_results = NULL;      // ~6.4 KB in PSRAM
 
 // Configurable scan channel time (in ms)
@@ -2810,6 +2812,7 @@ static esp_err_t create_sd_directories(void);
 static void sd_sync(void);
 static void safe_restart(void);
 static bool parse_gps_nmea(const char* nmea_sentence);
+static bool gps_process_uart_bytes(const uint8_t *data, size_t length);
 static void get_timestamp_string(char* buffer, size_t size);
 static void format_epoch_utc(time_t t, char* buffer, size_t size);
 static const char* get_auth_mode_wiggle(wifi_auth_mode_t mode);
@@ -7612,9 +7615,7 @@ static void wardrive_promisc_task(void *pvParameters) {
             int glen = uart_read_bytes(GPS_UART_NUM, (uint8_t*)wardrive_gps_buffer,
                                        GPS_BUF_SIZE - 1, pdMS_TO_TICKS(200));
             if (glen > 0) {
-                wardrive_gps_buffer[glen] = '\0';
-                char *gline = strtok(wardrive_gps_buffer, "\r\n");
-                while (gline) { parse_gps_nmea(gline); gline = strtok(NULL, "\r\n"); }
+                gps_process_uart_bytes((const uint8_t *)wardrive_gps_buffer, (size_t)glen);
             }
         }
     }
@@ -7813,12 +7814,7 @@ static void wardrive_promisc_task(void *pvParameters) {
         if (!external_feed) {
             gps_len = uart_read_bytes(GPS_UART_NUM, (uint8_t*)wardrive_gps_buffer, GPS_BUF_SIZE - 1, pdMS_TO_TICKS(10));
             if (gps_len > 0) {
-                wardrive_gps_buffer[gps_len] = '\0';
-                char *line = strtok(wardrive_gps_buffer, "\r\n");
-                while (line != NULL) {
-                    parse_gps_nmea(line);
-                    line = strtok(NULL, "\r\n");
-                }
+                gps_process_uart_bytes((const uint8_t *)wardrive_gps_buffer, (size_t)gps_len);
             }
         }
 
@@ -7869,12 +7865,8 @@ static void wardrive_promisc_task(void *pvParameters) {
                     gps_len = uart_read_bytes(GPS_UART_NUM, (uint8_t*)wardrive_gps_buffer,
                                               GPS_BUF_SIZE - 1, pdMS_TO_TICKS(1000));
                     if (gps_len > 0) {
-                        wardrive_gps_buffer[gps_len] = '\0';
-                        char *line = strtok(wardrive_gps_buffer, "\r\n");
-                        while (line != NULL) {
-                            parse_gps_nmea(line);
-                            line = strtok(NULL, "\r\n");
-                        }
+                        gps_process_uart_bytes((const uint8_t *)wardrive_gps_buffer,
+                                               (size_t)gps_len);
                     }
                 }
             }
@@ -8328,9 +8320,7 @@ static void antisurv_task(void *pvParameters) {
             int gps_len = uart_read_bytes(GPS_UART_NUM, (uint8_t*)wardrive_gps_buffer,
                                           GPS_BUF_SIZE - 1, pdMS_TO_TICKS(200));
             if (gps_len > 0) {
-                wardrive_gps_buffer[gps_len] = '\0';
-                char *line = strtok(wardrive_gps_buffer, "\r\n");
-                while (line != NULL) { parse_gps_nmea(line); line = strtok(NULL, "\r\n"); }
+                gps_process_uart_bytes((const uint8_t *)wardrive_gps_buffer, (size_t)gps_len);
             }
         }
 
@@ -23090,20 +23080,28 @@ static int cmd_set_html(int argc, char **argv)
     return 0;
 }
 
+static bool gps_raw_log_line(const char *line, void *ctx)
+{
+    (void)ctx;
+    MY_LOG_INFO(TAG, "[GPS RAW] %s", line);
+    return false;
+}
+
 static void gps_raw_task(void *pvParameters) {
     (void)pvParameters;
+    gps_nmea_stream_t raw_stream;
+    gps_nmea_stream_reset(&raw_stream);
 
     MY_LOG_INFO(TAG, "GPS raw reader started. Use 'stop' to exit.");
 
     while (gps_raw_active && !operation_stop_requested) {
         int len = uart_read_bytes(GPS_UART_NUM, (uint8_t *)wardrive_gps_buffer, GPS_BUF_SIZE - 1, pdMS_TO_TICKS(500));
         if (len > 0) {
-            wardrive_gps_buffer[len] = '\0';
-            char *line = strtok(wardrive_gps_buffer, "\r\n");
-            while (line != NULL) {
-                MY_LOG_INFO(TAG, "[GPS RAW] %s", line);
-                line = strtok(NULL, "\r\n");
-            }
+            gps_nmea_stream_feed(&raw_stream,
+                                 (const uint8_t *)wardrive_gps_buffer,
+                                 (size_t)len,
+                                 gps_raw_log_line,
+                                 NULL);
         }
     }
 
@@ -23392,15 +23390,11 @@ static void wardrive_task(void *pvParameters) {
         } else {
             int len = uart_read_bytes(GPS_UART_NUM, (uint8_t*)wardrive_gps_buffer, GPS_BUF_SIZE - 1, pdMS_TO_TICKS(100));
             if (len > 0) {
-                wardrive_gps_buffer[len] = '\0';
-                char* line = strtok(wardrive_gps_buffer, "\r\n");
-                while (line != NULL) {
-                    if (parse_gps_nmea(line)) {
-                        MY_LOG_INFO(TAG, "GPS: Lat=%.7f Lon=%.7f Alt=%.1fm Acc=%.1fm",
-                                   current_gps.latitude, current_gps.longitude,
-                                   current_gps.altitude, current_gps.accuracy);
-                    }
-                    line = strtok(NULL, "\r\n");
+                if (gps_process_uart_bytes((const uint8_t *)wardrive_gps_buffer,
+                                           (size_t)len) && current_gps.valid) {
+                    MY_LOG_INFO(TAG, "GPS: Lat=%.7f Lon=%.7f Alt=%.1fm Acc=%.1fm",
+                                current_gps.latitude, current_gps.longitude,
+                                current_gps.altitude, current_gps.accuracy);
                 }
             }
         }
@@ -32211,6 +32205,7 @@ static esp_err_t init_gps_uart(int baud_rate) {
     }
 
     uart_flush_input(GPS_UART_NUM);
+    gps_nmea_stream_reset(&wardrive_gps_stream);
     return ESP_OK;
 }
 
@@ -32442,32 +32437,6 @@ static esp_err_t create_sd_directories(void) {
     return ESP_OK;
 }
 
-// Copy the idx-th comma-separated field of an NMEA sentence into out.
-// Unlike strtok, empty fields are preserved (",," advances the index), which is
-// required for RMC where optional fields (speed/course) may be blank yet later
-// fields (the date) must still land at their fixed positions. Returns false if
-// the field index does not exist.
-static bool nmea_get_field(const char *s, int idx, char *out, size_t outsz) {
-    int f = 0;
-    const char *start = s;
-    for (;; s++) {
-        char c = *s;
-        if (c == ',' || c == '*' || c == '\0') {
-            if (f == idx) {
-                size_t n = (size_t)(s - start);
-                if (n >= outsz) n = outsz - 1;
-                memcpy(out, start, n);
-                out[n] = '\0';
-                return true;
-            }
-            if (c == '\0' || c == '*') break;   // end of sentence / checksum marker
-            f++;
-            start = s + 1;
-        }
-    }
-    return false;
-}
-
 // Seed the ESP32 system clock from a GPS UTC date+time (from $GxRMC). Runs once,
 // then only re-corrects on drift > 2 s so we don't call settimeofday every second.
 static void gps_seed_clock_from_utc(int yy, int mo, int dd, int hh, int mi, int ss) {
@@ -32493,103 +32462,51 @@ static void gps_seed_clock_from_utc(int yy, int mo, int dd, int hh, int mi, int 
     }
 }
 
-static bool parse_gps_nmea(const char* nmea_sentence) {
-    if (!nmea_sentence || strlen(nmea_sentence) < 10) {
-        return false;
+static bool parse_gps_nmea(const char* nmea_sentence)
+{
+    gps_nmea_result_t parsed;
+    if (!gps_nmea_parse_sentence(nmea_sentence, &parsed)) return false;
+
+    if (parsed.type == GPS_NMEA_SENTENCE_RMC) {
+        if (parsed.utc_valid) {
+            gps_seed_clock_from_utc(parsed.utc_year - 2000,
+                                    parsed.utc_month,
+                                    parsed.utc_day,
+                                    parsed.utc_hour,
+                                    parsed.utc_minute,
+                                    parsed.utc_second);
+        }
+        return true;
     }
 
-    // Parse GPRMC/GNRMC for real UTC date+time and seed the system clock. GGA carries
-    // only time-of-day (no date), so RMC is what makes WiGLE FirstSeen a real timestamp.
-    if (strncmp(nmea_sentence, "$GPRMC", 6) == 0 || strncmp(nmea_sentence, "$GNRMC", 6) == 0) {
-        char utc[16] = "", status[4] = "", date[12] = "";
-        nmea_get_field(nmea_sentence, 1, utc, sizeof(utc));      // HHMMSS(.sss)
-        nmea_get_field(nmea_sentence, 2, status, sizeof(status)); // A=valid, V=void
-        nmea_get_field(nmea_sentence, 9, date, sizeof(date));     // DDMMYY
-        if (status[0] == 'A' && strlen(utc) >= 6 && strlen(date) == 6) {
-            int hh = (utc[0]-'0')*10 + (utc[1]-'0');
-            int mi = (utc[2]-'0')*10 + (utc[3]-'0');
-            int ss = (utc[4]-'0')*10 + (utc[5]-'0');
-            int dd = (date[0]-'0')*10 + (date[1]-'0');
-            int mo = (date[2]-'0')*10 + (date[3]-'0');
-            int yy = (date[4]-'0')*10 + (date[5]-'0');
-            gps_seed_clock_from_utc(yy, mo, dd, hh, mi, ss);
+    if (parsed.type == GPS_NMEA_SENTENCE_GGA) {
+        current_gps.satellites = parsed.satellites;
+        current_gps.valid = parsed.fix_valid;
+        if (parsed.fix_valid) {
+            current_gps.latitude = parsed.latitude;
+            current_gps.longitude = parsed.longitude;
+            current_gps.altitude = parsed.altitude;
+            current_gps.accuracy = parsed.accuracy;
         }
-        return true;  // RMC handled; lat/lon come from GGA
+        return parsed.fix_valid;
     }
 
-    // Parse GPGGA sentence for basic GPS data
-    if (strncmp(nmea_sentence, "$GPGGA", 6) == 0 || strncmp(nmea_sentence, "$GNGGA", 6) == 0) {
-        char sentence[256];
-        strncpy(sentence, nmea_sentence, sizeof(sentence) - 1);
-        sentence[sizeof(sentence) - 1] = '\0';
-        
-        char *token = strtok(sentence, ",");
-        int field = 0;
-        float lat_deg = 0, lat_min = 0;
-        float lon_deg = 0, lon_min = 0;
-        char lat_dir = 'N', lon_dir = 'E';
-        int quality = 0;
-        float altitude = 0;
-        float hdop = 1.0;
-        
-        while (token != NULL) {
-            switch (field) {
-                case 2: // Latitude DDMM.MMMM
-                    if (strlen(token) > 4) {
-                        lat_deg = (token[0] - '0') * 10 + (token[1] - '0');
-                        lat_min = atof(token + 2);
-                    }
-                    break;
-                case 3: // Latitude direction
-                    lat_dir = token[0];
-                    break;
-                case 4: // Longitude DDDMM.MMMM
-                    if (strlen(token) > 5) {
-                        lon_deg = (token[0] - '0') * 100 + (token[1] - '0') * 10 + (token[2] - '0');
-                        lon_min = atof(token + 3);
-                    }
-                    break;
-                case 5: // Longitude direction
-                    lon_dir = token[0];
-                    break;
-                case 6: // GPS quality
-                    quality = atoi(token);
-                    break;
-                case 7: // Number of satellites
-                    current_gps.satellites = atoi(token);
-                    break;
-                case 8: // HDOP
-                    hdop = atof(token);
-                    break;
-                case 9: // Altitude
-                    altitude = atof(token);
-                    break;
-            }
-            token = strtok(NULL, ",");
-            field++;
-        }
-        
-        if (quality > 0) {
-            // Convert to decimal degrees
-            current_gps.latitude = lat_deg + lat_min / 60.0;
-            if (lat_dir == 'S') current_gps.latitude = -current_gps.latitude;
-            
-            current_gps.longitude = lon_deg + lon_min / 60.0;
-            if (lon_dir == 'W') current_gps.longitude = -current_gps.longitude;
-            
-            current_gps.altitude = altitude;
-            current_gps.accuracy = hdop * 4.0; // Rough accuracy estimate
-            current_gps.valid = true;
-            
-            return true;
-        } else {
-            current_gps.satellites = 0;
-            current_gps.valid = false;
-            return false;
-        }
-    }
-    
     return false;
+}
+
+static bool gps_apply_nmea_line(const char *line, void *ctx)
+{
+    (void)ctx;
+    return parse_gps_nmea(line) && current_gps.valid;
+}
+
+static bool gps_process_uart_bytes(const uint8_t *data, size_t length)
+{
+    return gps_nmea_stream_feed(&wardrive_gps_stream,
+                                data,
+                                length,
+                                gps_apply_nmea_line,
+                                NULL);
 }
 
 // Format an absolute UTC epoch as WiGLE-style "YYYY-MM-DD HH:MM:SS".
@@ -32668,15 +32585,9 @@ static bool wait_for_gps_fix(int timeout_seconds) {
             // Read GPS data from UART/NMEA source
             int len = uart_read_bytes(GPS_UART_NUM, (uint8_t*)wardrive_gps_buffer, GPS_BUF_SIZE - 1, pdMS_TO_TICKS(1000));
             if (len > 0) {
-                wardrive_gps_buffer[len] = '\0';
-                char* line = strtok(wardrive_gps_buffer, "\r\n");
-                while (line != NULL) {
-                    if (parse_gps_nmea(line)) {
-                        if (current_gps.valid) {
-                            return true;  // GPS fix obtained
-                        }
-                    }
-                    line = strtok(NULL, "\r\n");
+                if (gps_process_uart_bytes((const uint8_t *)wardrive_gps_buffer,
+                                           (size_t)len) && current_gps.valid) {
+                    return true;  // GPS fix obtained
                 }
             }
         }
