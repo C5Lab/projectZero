@@ -27,6 +27,13 @@ PMKID/M1 tego samego BSSID w ciągu 5 s; wymaga zgodnego kanału, aktualnej
 sesji i wybranego AP WPA2-PSK/CCMP. Sam `evil_twin_suspect` nie uruchamia
 transmisji ani żądań. Brak akcji portalowej/HTTP.
 
+`ARMED ... ACTIVE=1` oznacza gotowość warunkowej bramki, nie próbę TX.
+Sekwencja deauth musi zmieścić się w 10 s; burst poniżej 1 s jest ignorowany.
+M1 musi zawierać PMKID i adres klienta, a od niego oraz ostatniego deauth do
+decyzji może minąć najwyżej 5 s. Dwa alerty `deauth_flood` nie zastępują
+tych warunków. Pełny opis i wynik prób na własnym AP zawiera
+[manual JanOS](komendy-defensywne-janos.md#wabik).
+
 ## Linie odpowiedzi
 
 Po udanym starcie:
@@ -88,6 +95,11 @@ Linia akcji, wyłącznie przy `--active` i spełnionych warunkach:
 `OUTCOME=tx_accepted` oznacza, że API przyjęło ramkę, a nie sukces obrony.
 `tx_failed` oznacza odmowę/błąd w próbie. Klient nie powinien syntetyzować
 rekordu ACTION z samego ALERT.
+
+W trzech sesjach użytkownika z `--active` na własnym `TP-Link_0E90` JanOS
+potwierdził ARMED i zgłosił alerty deauth, ale Tab5 odczytał
+`TX API=0/0/0` i nie odebrał ACTION. Na tym AP wabik nie został uruchomiony;
+logi nie rozstrzygają, który wewnętrzny warunek nie zaszedł.
 
 Zakończenie i odmowa:
 

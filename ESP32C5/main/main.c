@@ -1109,7 +1109,9 @@ typedef struct {
     bool valid, owned;
 } security_report_t;
 static const char *analyzer_host_busy_reason(void);
-#define SECURITY_WORKER_STACK_BYTES 5120U
+/* defense_core_observe alone uses about 5 KiB with the current compiler;
+ * the shared worker also retains its caller frames and detector callbacks. */
+#define SECURITY_WORKER_STACK_BYTES 16384U
 #define SECURITY_WORKER_STACK_DEPTH \
     (SECURITY_WORKER_STACK_BYTES / sizeof(StackType_t))
 static struct {

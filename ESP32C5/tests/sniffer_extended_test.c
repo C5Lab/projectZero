@@ -315,6 +315,25 @@ static void binary_zero_ssid_is_not_assumed_hidden(void) {
         assert(!memcmp(ap.resolved_ssid,zero,sizeof(zero)));
     }
 }
+static void advertised_channel_evidence(void) {
+    sx_observation_t o;
+    const uint8_t ds_two[] = {2}, ds_three[] = {3};
+    const uint8_t ht_two[] = {2};
+    start(0x80); ie(0, "Test", 4); ie(3, ds_two, sizeof(ds_two));
+    o = parse(); assert(o.complete && o.advertised_channel == 2);
+    start(0x80); ie(0, "Test", 4); ie(61, ht_two, sizeof(ht_two));
+    o = parse(); assert(o.complete && o.advertised_channel == 2);
+    start(0x80); ie(0, "Test", 4); ie(3, ds_two, sizeof(ds_two));
+    ie(61, ht_two, sizeof(ht_two));
+    o = parse(); assert(o.advertised_channel == 2);
+    start(0x80); ie(0, "Test", 4); ie(3, ds_three, sizeof(ds_three));
+    ie(61, ht_two, sizeof(ht_two));
+    o = parse(); assert(o.advertised_channel == 0);
+    start(0x80); ie(0, "Test", 4); ie(3, "", 0);
+    o = parse(); assert(o.advertised_channel == 0);
+    start(0x80); ie(0, "Test", 4);
+    o = parse(); assert(o.advertised_channel == 0);
+}
 static void examples(bool vendor) {
     const uint8_t wps[] = {0,0x50,0xf2,4,0x10,0x44,0,1,2,0x10,0x08,0,2,0,0x80};
     const uint8_t binary_name[] = {'H','o','m','e','|','B','\r','\n',0,0xff};
@@ -342,6 +361,7 @@ static void examples(bool vendor) {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1],"--examples")) { examples(argc > 2); return 0; }
     binary_zero_ssid_is_not_assumed_hidden();
+    advertised_channel_evidence();
     reject_invalid_transmitters();
     hidden_and_discovery(); security_profiles(); rsnxe_and_country_evidence();
     wps_attributes(); truncation_and_format();

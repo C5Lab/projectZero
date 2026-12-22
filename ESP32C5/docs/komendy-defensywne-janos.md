@@ -64,14 +64,47 @@ oddzielnej próby na własnym sprzęcie.
 <a id="wabik"></a>
 ## Aktywny wabik
 
-`--active` jest dozwolone tylko po `--only`. Potrzebuje wybranego AP
-WPA2-PSK/CCMP, trzech deauth w odstępach 1–5 s i odebranego PMKID/M1 dla
-tego samego BSSID w ciągu 5 s. Worker może spróbować nadać syntetyczny
-PMKID-M1: maksymalnie dwie próby na sesję, cooldown 60 s. Domyślna sesja
-jest pasywna. `[DEFENSE] ACTION ... OUTCOME=tx_accepted` oznacza wyłącznie
-akceptację ramki przez API, a nie potwierdzoną emisję ani skutek obrony.
-`defense stop` wyłącza kolejne próby. `evil_twin_suspect` nie uruchamia
-żadnych żądań do portalu; funkcja portalowa jest wyłączona decyzją D10.
+Domyślna sesja jest pasywna. `--active` wymaga `--only`, ukończonego skanu i
+jawnie wybranego AP WPA2-PSK/CCMP. Odpowiedź `ARMED ... ACTIVE=1` potwierdza
+start sesji, ale nie oznacza, że wabik wykonał próbę TX.
+
+Worker może zarezerwować próbę tylko wtedy, gdy dla tego samego BSSID i
+kanału odebrał co najmniej trzy deauth/disassoc w odstępach **1–5 s** (cała
+sekwencja najwyżej 10 s) oraz poprawny EAPOL M1 **z PMKID** i adresem STA.
+Od M1 i od ostatniej ramki deauth do decyzji może upłynąć najwyżej 5 s.
+Jednorazowy burst z odstępami poniżej 1 s nie przechodzi bramki kadencji.
+Cel musi być na aktualnym kanale, a sesja nadal posiadać lease radia.
+Obowiązują najwyżej dwie próby na sesję i 60 s przerwy dla tego samego AP.
+Sama liczba alertów `deauth_flood` nie steruje wabikiem: dwa alerty oznaczają
+dwa okna przekroczenia progu detektora, a nie spełnienie bramki kadencji i M1.
+
+Po spełnieniu bramki worker buduje syntetyczną ramkę AP→STA `PMKID-M1` z
+losowym PMK, nonce i replay counter, po czym wywołuje `esp_wifi_80211_tx`.
+To nie jest prawdziwy handshake własnego AP ani mechanizm zatrzymywania
+nadajnika deauth. `defense stop` blokuje wybór nowych prób. Rekord
+`[DEFENSE] ACTION` i liczniki `TX_ATTEMPTS/TX_ACCEPTED/TX_FAILED` opisują
+próbę na API sterownika; `OUTCOME=tx_accepted` nie potwierdza emisji RF,
+odbioru ani skutku. `PMKID=0/0` w statusie oznacza zero alertów/zdarzeń tego
+detektora, nie liczbę wszystkich odebranych M1. Brak `ACTION` przy
+`TX_ATTEMPTS=0` oznacza, że do wywołania TX nie doszło. Status nie pokazuje
+jeszcze, który wewnętrzny warunek bramki odrzucił kandydata.
+
+**Wynik prób użytkownika na własnym AP (22.12.2026).** W dwóch sesjach
+`--active` na `TP-Link_0E90` JanOS potwierdził `ACTIVE=1` w rekordzie
+`ARMED TARGETS=1 ONLY=1 ACTIVE=1` i zgłosił po dwa `deauth_flood`.
+W trzeciej sesji z próbą PMKID,
+a następnie AutoDeauth, zgłosił trzy takie alerty. We wszystkich trzech
+sesjach Tab5 pokazał `TX API=0/0/0` i nie odebrał rekordu `ACTION`: wabik
+**nie uruchomił nawet próby TX**. WiFit3 pokazał M1 z `PMKID✗`, a osobna
+próba PMKID na tym AP zwróciła `No PMKID in M1`. To jest wskazówka dotycząca
+bramki M1, lecz log WiFit3 nie zawiera wszystkich ramek widzianych przez
+JanOS; bez telemetrii bramki nie da się ustalić dokładnego powodu braku
+akcji. Handshake uzyskany przez WiFit3 nie dowodzi skuteczności wabika ani
+przyspieszenia przechwycenia. Szczegóły obu scenariuszy zapisano w
+[statusie prób D09](plan-naprawy-status.md).
+
+`evil_twin_suspect` nie uruchamia żadnych żądań do portalu; funkcja
+portalowa jest wyłączona decyzją D10, a D10b pozostaje zablokowany.
 
 <a id="deauth"></a>
 ## Stary `deauth_detector`

@@ -62,6 +62,7 @@ typedef struct {
     sx_source_t source;
     bool complete, ssid_present;
     uint8_t ssid[32], ssid_len;
+    uint8_t advertised_channel; /* DS/HT primary channel; zero if unknown or conflicting. */
     int8_t hidden, privacy;
     sx_security_t rsn, wpa;
     sx_wps_t wps;

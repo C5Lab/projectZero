@@ -138,6 +138,8 @@ bool sx_parse(const uint8_t *f, size_t len, sx_observation_t *o) {
     size_t pos = 24+fixed, wps_len = 0;
     uint8_t wps_bytes[SX_WPS_IE_BYTES];
     bool wps_seen = false, wps_overflow = false;
+    uint8_t ds_channel = 0, ht_channel = 0;
+    bool channel_conflict = false;
     while (pos < len) {
         if (len-pos < 2) { incomplete_advertisement(o,advertisement); return true; }
         uint8_t id = f[pos], n = f[pos+1]; pos += 2;
@@ -151,6 +153,19 @@ bool sx_parse(const uint8_t *f, size_t len, sx_observation_t *o) {
                 for (unsigned i=0; i<n; ++i) zero &= p[i] == 0;
                 o->hidden = zero ? 1 : 0;
             }
+        } else if (advertisement && id == 3) {
+            /* DS Parameter Set identifies the transmitting AP's 2.4 GHz
+             * primary channel, independent of the receiver's tuned channel. */
+            if (n != 1 || p[0] == 0 || p[0] > 14 ||
+                (ds_channel != 0 && ds_channel != p[0]))
+                channel_conflict = true;
+            else ds_channel = p[0];
+        } else if (advertisement && id == 61) {
+            /* HT Operation supplies the primary channel when DS is absent. */
+            if (n < 1 || p[0] == 0 || p[0] > 233 ||
+                (ht_channel != 0 && ht_channel != p[0]))
+                channel_conflict = true;
+            else ht_channel = p[0];
         } else if (advertisement && id == 48) {
             if (o->rsn.status != SX_UNKNOWN) return true;
             security(p,n,true,&o->rsn);
@@ -181,6 +196,9 @@ bool sx_parse(const uint8_t *f, size_t len, sx_observation_t *o) {
     }
     if (!o->ssid_present) return true;
     o->complete = true;
+    if (!channel_conflict &&
+        (ds_channel == 0 || ht_channel == 0 || ds_channel == ht_channel))
+        o->advertised_channel = ds_channel != 0 ? ds_channel : ht_channel;
     if (advertisement) {
         if (o->rsn.status == SX_UNKNOWN) o->rsn.status = SX_ABSENT;
         if (o->wpa.status == SX_UNKNOWN) o->wpa.status = SX_ABSENT;

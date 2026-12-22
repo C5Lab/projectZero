@@ -366,7 +366,8 @@ size_t defense_core_observe(defense_core_t *core,
             wifi_trust_field_mask_t conflicts = 0U;
             wifi_trust_ingest_result_t ingested =
                 wifi_trust_table_observe_with_workspace(
-                    &core->trust_observed, &observation, channel, now_us,
+                    &core->trust_observed, &observation,
+                    observation.advertised_channel, now_us,
                     &builder, &conflicts, &core->trust_workspace);
             wifi_trust_profile_t current;
             memset(&current, 0, sizeof(current));
@@ -400,7 +401,7 @@ size_t defense_core_observe(defense_core_t *core,
                 alert.alert = true;
                 alert.type = "trust_drift";
                 memcpy(alert.bssid, current.bssid, 6U);
-                alert.channel = channel;
+                alert.channel = current.channel != 0U ? current.channel : channel;
                 alert.count = (uint32_t)differences;
                 alert.timestamp_us = now_us;
                 note_alert(core, &alert);
