@@ -9,7 +9,11 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipUnless(shutil.which(os.environ.get("CC", "gcc")), "C compiler required")
+def wsl_path(path):
+    path = Path(path).resolve()
+    return f"/mnt/{path.drive.rstrip(':').lower()}/{path.relative_to(path.anchor).as_posix()}"
+
+
 class PMKIDTest(unittest.TestCase):
     def run_c(self, name):
         with tempfile.TemporaryDirectory(prefix="janos-pmkid-") as temp:
@@ -20,17 +24,28 @@ class PMKIDTest(unittest.TestCase):
                            "esp_heap_caps.h", "esp_log.h", "esp_timer.h"):
                 (temp / header).write_text('#include "pmkid_host_runtime.h"\n')
             executable = temp / name
-            command = [os.environ.get("CC", "gcc"), "-std=c11", "-Wall", "-Wextra",
-                       "-Werror", "-D_POSIX_C_SOURCE=200809L",
-                       "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-                       "-I", str(temp), "-I", str(ROOT / "main"),
-                       "-I", str(ROOT / "tests"),
-                       "-I", str(ROOT / "components/pcap_serializer/include"),
-                       str(ROOT / "tests" / f"{name}.c"),
-                       str(ROOT / "main/pmkid_parser.c"), "-o", str(executable)]
+            compiler = shutil.which(os.environ.get("CC", "gcc"))
+            self.assertTrue(compiler or shutil.which("wsl.exe"), "host C compiler required")
+            flags = ["-std=c11", "-Wall", "-Wextra", "-Werror",
+                     "-D_POSIX_C_SOURCE=200809L", "-fsanitize=address,undefined",
+                     "-fno-omit-frame-pointer"]
+            paths = [temp, ROOT / "main", ROOT / "tests",
+                     ROOT / "components/pcap_serializer/include"]
+            sources = [ROOT / "tests" / f"{name}.c",
+                       ROOT / "main/pmkid_parser.c"]
+            if compiler:
+                command = [compiler, *flags,
+                           *[arg for path in paths for arg in ("-I", str(path))],
+                           *map(str, sources), "-o", str(executable)]
+                run = [str(executable)]
+            else:
+                command = ["wsl.exe", "cc", *flags,
+                           *[arg for path in paths for arg in ("-I", wsl_path(path))],
+                           *map(wsl_path, sources), "-o", wsl_path(executable)]
+                run = ["wsl.exe", "--cd", wsl_path(temp), wsl_path(executable)]
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            result = subprocess.run([str(executable)], cwd=temp, capture_output=True,
+            result = subprocess.run(run, cwd=temp, capture_output=True,
                                     text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             if name == "pmkid_capture_test":

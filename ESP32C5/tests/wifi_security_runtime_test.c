@@ -636,11 +636,14 @@ static void platform_initial_tune_and_split_stop(void)
     platform_t p;
     platform_setup(&p);
     wifi_security_session_config_t c = session_config(&p);
-    c.module = WIFI_SECURITY_MODULE_DEAUTH_V2;
+    c.module = WIFI_SECURITY_MODULE_DEFENSE;
     c.receive_policy = WIFI_SECURITY_RECEIVE_MGMT;
     c.initial_channel = 6U;
     assert(wifi_security_session_start(&p.session, &c, 5000) ==
            WIFI_SECURITY_SESSION_OK);
+    assert(p.session.active);
+    assert(p.core.runtime.status.running);
+    assert(p.core.runtime.status.module == WIFI_SECURITY_MODULE_DEFENSE);
     p.opening = false;
     expect_trace(&p, "VAHSFPTCINEM");
     assert(p.applied_policy == WIFI_SECURITY_RECEIVE_MGMT);
@@ -870,7 +873,7 @@ static void shield_identity(void)
     assert(WIFI_SECURITY_MODULE_TRUST_MONITOR == 3);
     const wifi_security_module_t modules[] = {
         WIFI_SECURITY_MODULE_SAE_GUARD, WIFI_SECURITY_MODULE_TRUST_MONITOR,
-        WIFI_SECURITY_MODULE_SHIELD, WIFI_SECURITY_MODULE_WPS_GUARD
+        WIFI_SECURITY_MODULE_SHIELD, WIFI_SECURITY_MODULE_DEFENSE
     };
     for (unsigned i = 0; i < 4; ++i) {
         wifi_security_runtime_request_stop(&f.runtime);

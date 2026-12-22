@@ -2,7 +2,6 @@
 #define WIFI_SECURITY_RUNTIME_H
 
 #include "wifi_security_frame.h"
-#include "wifi_shield_core.h"
 
 #define WIFI_SECURITY_POOL_SLOTS 8U
 
@@ -45,8 +44,7 @@ typedef void (*wifi_security_worker_poll_fn)(void *context);
 
 typedef struct {
     uint32_t generation;
-    /* Adapter-provided receive timestamp. Shield supplies its lifecycle
-     * monotonic clock so response latency never crosses clock domains. */
+    /* Adapter-provided receive timestamp in the session's clock domain. */
     uint64_t timestamp_us;
     uint16_t captured_len;
     uint16_t original_len;
@@ -60,9 +58,6 @@ typedef bool (*wifi_security_consume_fn)(
     void *context, const wifi_security_frame_slot_t *slot,
     const wifi_security_decoded_t *decoded);
 
-typedef bool (*wifi_security_compact_consume_fn)(
-    void *context, const wifi_shield_compact_event_t *event);
-
 typedef struct {
     wifi_security_module_t module;
     uint32_t generation;
@@ -75,7 +70,7 @@ typedef struct {
     uint32_t generation;
     uint32_t received, queued, processed, truncated, dropped_pool;
     uint32_t dropped_queue, stale_generation, decode_rejected;
-    /* Shield RX_DROPS: saturating admission losses across both bounded lanes. */
+    /* Saturating pool and queue admission losses. */
     uint32_t rx_drops;
     bool running, stopping;
 } wifi_security_runtime_status_t;
@@ -83,7 +78,7 @@ typedef struct {
 /* enter/leave must be paired, bounded, callback-safe mutual exclusion with
  * acquire/release ordering. NULL/NULL is only for externally serialized use.
  * notify is optional, nonblocking, and called outside the lock on an empty to
- * nonempty transition across both lanes. It must only wake a worker, never call drain inline.
+ * nonempty transition. It must only wake a worker, never drain inline.
  * Hooks and their context live until all calls (including callbacks) have joined.
  */
 typedef struct {
@@ -106,31 +101,7 @@ typedef struct {
     uint8_t queue_capacity, queue_head, queue_count;
     uint32_t last_generation;
     bool callbacks_open, draining;
-    /* Borrowed fixed 24-entry storage, never an inline array or heap owner. */
-    wifi_shield_compact_event_t *compact_events;
-    wifi_security_compact_consume_fn compact_consume;
-    void *compact_context;
-    uint8_t compact_head, compact_count, compact_deauth_count;
 } wifi_security_runtime_t;
-
-/* Idle-only binding. storage holds at least WIFI_SHIELD_COMPACT_EVENT_CAPACITY
- * entries, exclusively borrowed through successful finish and platform callback
- * join. NULL detaches. Finish wipes and detaches; each session binds afresh.
- * The worker invokes consume outside the lock, with an ephemeral event view.
- * No allocation: the platform may supply PSRAM in its later lifecycle adapter. */
-bool wifi_security_runtime_bind_compact(wifi_security_runtime_t *runtime,
-    wifi_shield_compact_event_t *storage,
-    wifi_security_compact_consume_fn consume, void *context);
-bool wifi_security_runtime_detach_compact(wifi_security_runtime_t *runtime);
-
-/* Shield-only callback admission, same generation/close fence as full frames.
- * At most 16 Deauth/Disassoc entries; the remaining eight admit control/Defence.
- * Copies metadata and <=64 raw bytes, never parses. Shares one worker wakeup
- * with the full lane. Counters received/queued/processed include both lanes;
- * compact capacity/unbound losses increment dropped_queue and rx_drops.
- * request_stop and platform worker_stop use no queue entry. */
-bool wifi_security_runtime_submit_compact(wifi_security_runtime_t *runtime,
-    const wifi_shield_compact_event_t *event);
 
 /* Init once before publication, never on a live runtime. Capacity is 1..8;
  * production adapters should use WIFI_SECURITY_POOL_SLOTS. No heap is used.

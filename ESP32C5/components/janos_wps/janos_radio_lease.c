@@ -46,6 +46,7 @@ static bool matches(const janos_radio_lease_t *lease,
                     janos_radio_owner_t owner, uint32_t generation)
 {
     return lease && owner > JANOS_RADIO_OWNER_NONE &&
+        owner != JANOS_RADIO_OWNER_RESERVED_4 &&
         owner <= JANOS_RADIO_OWNER_SHIELD && generation != 0U &&
         atomic_load_explicit(&lease->owner, memory_order_acquire) ==
             (uint32_t)owner &&
@@ -58,6 +59,7 @@ janos_radio_lease_result_t janos_radio_lease_acquire(
     uint32_t *generation_out)
 {
     if (!lease || owner <= JANOS_RADIO_OWNER_NONE ||
+        owner == JANOS_RADIO_OWNER_RESERVED_4 ||
         owner > JANOS_RADIO_OWNER_SHIELD) return JANOS_RADIO_LEASE_INVALID;
     mutation_enter(lease);
     janos_radio_lease_result_t result = JANOS_RADIO_LEASE_BUSY;

@@ -117,8 +117,6 @@
 #include "csa_detector_core.h"
 #include "deauth_target_core.h"
 #include "deauth_defence_cli.h"
-#include "deauth_defence_runtime.h"
-#include "pmkid_probe_detector.h"
 #include "oled_display.h"
 #include "nrf24_jammer.h"
 #include "zig_recon.h"
@@ -130,16 +128,9 @@
 #include "wifi_analyzer.h"
 #include "janos_psram_storage.h"
 #include "wifi_security_runtime.h"
-#include "wifi_shield.h"
-#include "wifi_shield_wire.h"
-#include "wifi_shield_output_platform.h"
-#include "wifi_shield_storage_bundle.h"
-#include "wifi_shield_journal_platform.h"
-#include "wps_guard.h"
-#include "sae_guard.h"
 #include "defense.h"
-#include "wifi_trust.h"
-#include "wifi_trust_deadline.h"
+#include "wpa_decoy.h"
+#include "wpa_crypto_primitives.h"
 #include "client_isolation_command.h"
 #include "router_audit.h"
 #include "led_status_core.h"
@@ -653,235 +644,24 @@ static int64_t deauth_detector_last_channel_hop = 0;
 #define DETECTOR_EVENT_CAPACITY 24
 #define DETECTOR_DEAUTH_CAPACITY 16
 #define DETECTOR_DEAUTH_PREFIX_SIZE 26
-#define DETECTOR_MGMT_PREFIX_SIZE 64
-#define DETECTOR_TRACE_CONFIRM_MS 1000
-#define DETECTOR_TRACE_IDLE_RELEASE_MS 20000
-#define DETECTOR_TRACE_MAX_CANDIDATES 5
-#define DETECTOR_RESOLVED_SSID_CAPACITY 8
-#define DETECTOR_SSID_PASSIVE_WAIT_MS 750
-#define DETECTOR_SSID_ACTIVE_MIN_MS 20
-#define DETECTOR_SSID_ACTIVE_MAX_MS 60
-typedef enum {
-    DETECTOR_EVENT_DEAUTH = 0,
-    DETECTOR_EVENT_DISASSOC,
-    DETECTOR_EVENT_CSA,
-    DETECTOR_EVENT_AUTH,
-    DETECTOR_EVENT_ASSOC,
-    DETECTOR_EVENT_REASSOC,
-} detector_event_kind_t;
 typedef struct {
     csa_event_t observation;
     bool is_csa;
-    detector_event_kind_t kind;
-    uint32_t generation;
     int legacy_channel;
     char legacy_ssid[33];
-    uint8_t deauth_prefix[DETECTOR_DEAUTH_PREFIX_SIZE];
-    uint8_t management_prefix[DETECTOR_MGMT_PREFIX_SIZE];
-    uint8_t management_length;
-    int64_t rx_us;
 } detector_event_t;
 typedef struct { uint8_t bssid[6]; char ssid[33]; uint8_t channel; } detector_cache_entry_t;
-static detector_event_t detector_legacy_events[DETECTOR_EVENT_CAPACITY];
-static detector_cache_entry_t detector_legacy_cache[MAX_AP_CNT];
-static detector_cache_entry_t
-    detector_legacy_resolved_ssids[DETECTOR_RESOLVED_SSID_CAPACITY];
-static detector_event_t *detector_events = detector_legacy_events;
-static detector_cache_entry_t *detector_cache = detector_legacy_cache;
-static detector_cache_entry_t *detector_resolved_ssids =
-    detector_legacy_resolved_ssids;
+static detector_event_t detector_events[DETECTOR_EVENT_CAPACITY];
+static detector_cache_entry_t detector_cache[MAX_AP_CNT];
 _Static_assert(DEAUTH_TARGET_MAX == MAX_AP_CNT, "detector target and scan capacities differ");
-static deauth_target_filter_t detector_legacy_watch_filter;
-static deauth_target_filter_t *detector_watch_filter_storage =
-    &detector_legacy_watch_filter;
-#define detector_watch_filter (*detector_watch_filter_storage)
+static deauth_target_filter_t detector_watch_filter;
 static bool detector_watch_enabled;
 static size_t detector_cache_count;
-static size_t detector_resolved_ssid_count, detector_resolved_ssid_replace;
 static size_t detector_event_head, detector_event_count;
 static uint32_t detector_generation, detector_dropped, detector_dropped_total;
 static bool detector_accepting;
-static bool detector_details_mode, detector_details_announced;
-static bool detector_trace_requested, detector_trace_locked;
-static bool detector_defence_requested;
-static deauth_defence_runtime_t detector_defence_runtime;
-static pmkid_probe_detector_t detector_pmkid_probe;
-static uint32_t detector_defence_lease_generation;
-static uint8_t detector_defence_restore_channel;
-static wifi_second_chan_t detector_defence_restore_secondary;
-static bool detector_defence_restore_valid;
-static int64_t detector_trace_last_failure_ms = -2000;
-typedef struct {
-    int channel;
-    uint16_t count;
-    int32_t rssi_total;
-} detector_trace_candidate_t;
-static bool detector_trace_confirming;
-static uint8_t detector_trace_bssid[6];
-static detector_trace_candidate_t
-    detector_legacy_trace_candidates[DETECTOR_TRACE_MAX_CANDIDATES];
-static detector_trace_candidate_t *detector_trace_candidates =
-    detector_legacy_trace_candidates;
 static portMUX_TYPE detector_event_lock = portMUX_INITIALIZER_UNLOCKED;
-typedef struct {
-    detector_event_t events[DETECTOR_EVENT_CAPACITY];
-    detector_cache_entry_t cache[MAX_AP_CNT];
-    detector_cache_entry_t resolved_ssids[DETECTOR_RESOLVED_SSID_CAPACITY];
-    deauth_target_filter_t watch_filter;
-    detector_trace_candidate_t trace_candidates[DETECTOR_TRACE_MAX_CANDIDATES];
-    wifi_shield_target_t profile_targets[DEAUTH_TARGET_MAX];
-    deauth_defence_runtime_target_t
-        defence_targets[DEAUTH_DEFENCE_RUNTIME_TARGETS];
-    size_t defence_target_count;
-    wifi_shield_deauth_scan_token_t scan_token;
-    wifi_shield_deauth_radio_token_t defence_radio_token;
-    uint32_t runtime_generation;
-    int64_t oled_last_us;
-    int64_t overflow_last_ms;
-} detector_v2_context_t;
-static detector_v2_context_t *detector_v2_context;
-
-static bool deauth_detector_v2_context_acquire(void) {
-    if (detector_v2_context != NULL) return false;
-    detector_v2_context_t *context = heap_caps_calloc(
-        1U, sizeof(*context), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (context == NULL) return false;
-    portENTER_CRITICAL(&detector_event_lock);
-    detector_v2_context = context;
-    detector_events = context->events;
-    detector_cache = context->cache;
-    detector_resolved_ssids = context->resolved_ssids;
-    detector_watch_filter_storage = &context->watch_filter;
-    detector_trace_candidates = context->trace_candidates;
-    portEXIT_CRITICAL(&detector_event_lock);
-    return true;
-}
-
-static void deauth_detector_v2_context_release(detector_v2_context_t *context) {
-    if (context == NULL) return;
-    portENTER_CRITICAL(&detector_event_lock);
-    if (detector_v2_context == context) {
-        detector_v2_context = NULL;
-        detector_events = detector_legacy_events;
-        detector_cache = detector_legacy_cache;
-        detector_resolved_ssids = detector_legacy_resolved_ssids;
-        detector_watch_filter_storage = &detector_legacy_watch_filter;
-        detector_trace_candidates = detector_legacy_trace_candidates;
-    }
-    portEXIT_CRITICAL(&detector_event_lock);
-    volatile uint8_t *bytes = (volatile uint8_t *)context;
-    for (size_t i = 0U; i < sizeof(*context); ++i) bytes[i] = 0U;
-    heap_caps_free(context);
-}
-static size_t detector_trace_candidate_count, detector_trace_hop_index;
-static int detector_trace_first_channel, detector_trace_cached_channel;
-static int detector_trace_locked_channel;
-static int64_t detector_trace_deadline_ms, detector_trace_last_activity_ms;
-typedef struct {
-    bool pending;
-    uint8_t bssid[6];
-    uint8_t channel;
-    uint32_t generation;
-    int64_t deadline_ms;
-} detector_ssid_resolver_t;
-static detector_ssid_resolver_t detector_ssid_resolver;
-static uint8_t detector_targeted_scan_events_pending;
 static csa_rate_limit_t detector_csa_rate;
-
-static size_t detector_details_skip_csi(const char in[33], size_t i) {
-    while (i < 32 && in[i]) {
-        uint8_t c = (uint8_t)in[i++];
-        if (c >= 0x40 && c <= 0x7e) break;
-    }
-    return i;
-}
-
-static size_t detector_details_skip_control_string(const char in[33], size_t i) {
-    while (i < 32 && in[i]) {
-        uint8_t c = (uint8_t)in[i];
-        if (c == 0x07 || c == 0x9c) return i + 1;
-        if (c == 0x1b && i + 1 < 32 && in[i + 1] == '\\') return i + 2;
-        ++i;
-    }
-    return i;
-}
-
-// Keep printable UTF-8; omit controls, ANSI sequences and field separators.
-static void detector_details_safe_ssid(char out[33], const char in[33]) {
-    size_t used = 0, characters = 0;
-    for (size_t i = 0; i < 32 && in[i] && characters < 32;) {
-        uint8_t c = (uint8_t)in[i];
-        if (c == 0x1b) {
-            ++i;
-            if (i >= 32 || !in[i]) break;
-            uint8_t command = (uint8_t)in[i++];
-            if (command == '[') {
-                i = detector_details_skip_csi(in, i);
-            } else if (command == ']' || command == 'P' || command == 'X' ||
-                       command == '^' || command == '_') {
-                i = detector_details_skip_control_string(in, i);
-            } else if (command >= 0x20 && command <= 0x2f) {
-                while (i < 32 && in[i] && (uint8_t)in[i] >= 0x20 &&
-                       (uint8_t)in[i] <= 0x2f) ++i;
-                if (i < 32 && in[i] && (uint8_t)in[i] >= 0x30 &&
-                    (uint8_t)in[i] <= 0x7e) ++i;
-            }
-            continue;
-        }
-        if (c == 0x9b) {
-            i = detector_details_skip_csi(in, i + 1);
-            continue;
-        }
-        if (c == 0x90 || c == 0x98 || c == 0x9d || c == 0x9e || c == 0x9f) {
-            i = detector_details_skip_control_string(in, i + 1);
-            continue;
-        }
-        if (c < 0x20 || c == 0x7f || c == '|' || c == 0x9c) {
-            ++i;
-            continue;
-        }
-        if (c < 0x80) {
-            out[used++] = (char)c;
-            ++characters;
-            ++i;
-            continue;
-        }
-        size_t bytes = 0;
-        uint32_t codepoint = 0;
-        if (c >= 0xc2 && c <= 0xdf) { bytes = 2; codepoint = c & 0x1f; }
-        else if (c >= 0xe0 && c <= 0xef) { bytes = 3; codepoint = c & 0x0f; }
-        else if (c >= 0xf0 && c <= 0xf4) { bytes = 4; codepoint = c & 0x07; }
-        if (!bytes || i + bytes > 32 || used + bytes > 32) {
-            ++i;
-            continue;
-        }
-        bool valid = true;
-        for (size_t j = 1; j < bytes; ++j) {
-            uint8_t next = (uint8_t)in[i + j];
-            if ((next & 0xc0) != 0x80) { valid = false; break; }
-            codepoint = (codepoint << 6) | (next & 0x3f);
-        }
-        if (!valid || codepoint < (bytes == 2 ? 0x80U : bytes == 3 ? 0x800U : 0x10000U) ||
-            codepoint > 0x10ffffU || (codepoint >= 0xd800U && codepoint <= 0xdfffU)) {
-            ++i;
-            continue;
-        }
-        // Also suppress Unicode control and direction-formatting characters.
-        if ((codepoint >= 0x80 && codepoint <= 0x9f) || codepoint == 0x61c ||
-            (codepoint >= 0x200b && codepoint <= 0x200f) ||
-            (codepoint >= 0x2028 && codepoint <= 0x202e) ||
-            (codepoint >= 0x2060 && codepoint <= 0x206f) || codepoint == 0xfeff) {
-            i += bytes;
-            continue;
-        }
-        memcpy(out + used, in + i, bytes);
-        used += bytes;
-        ++characters;
-        i += bytes;
-    }
-    out[used] = 0;
-    if (!used) strcpy(out, "<Unknown>");
-}
 // Deauth detector OLED shared state (written/rendered only by detector task)
 static volatile char dd_oled_ssid[22] = {0};
 static volatile char dd_oled_bssid[18] = {0};
@@ -1349,11 +1129,6 @@ static struct {
     SemaphoreHandle_t lifecycle;
     uint32_t callback_generation;
     janos_radio_owner_t owner;
-    uint32_t shield_scan_generation;
-    uint8_t shield_staged_channel;
-    wifi_security_module_t shield_scan_module;
-    wifi_security_module_t baseline_module;
-    bool shield_scan_reserved;
     bool worker_stop, initialized;
 } security_platform = {
     .lock = portMUX_INITIALIZER_UNLOCKED,
@@ -1382,118 +1157,6 @@ static void security_notify(void *context)
     if (security_platform.worker != NULL)
         xTaskNotifyGive(security_platform.worker);
     security_leave(NULL);
-}
-
-/* Explicit adapter conversion: the detector's private enum is not a public ABI. */
-static wifi_shield_compact_kind_t security_shield_kind(detector_event_kind_t kind)
-{
-    switch (kind) {
-    case DETECTOR_EVENT_DEAUTH: return WIFI_SHIELD_COMPACT_DEAUTH;
-    case DETECTOR_EVENT_DISASSOC: return WIFI_SHIELD_COMPACT_DISASSOC;
-    case DETECTOR_EVENT_CSA: return WIFI_SHIELD_COMPACT_CSA;
-    case DETECTOR_EVENT_AUTH: return WIFI_SHIELD_COMPACT_AUTH;
-    case DETECTOR_EVENT_ASSOC: return WIFI_SHIELD_COMPACT_ASSOC;
-    case DETECTOR_EVENT_REASSOC: return WIFI_SHIELD_COMPACT_REASSOC;
-    }
-    return WIFI_SHIELD_COMPACT_DEAUTH;
-}
-
-/* Callback-safe classifier for Shield's only DATA-plane input: an unprotected,
- * unfragmented LLC/SNAP EAPOL frame. Ordinary channel traffic is rejected
- * before it can consume one of the eight full-frame worker slots. Semantic WPS
- * parsing and all mutable policy remain in the worker. */
-static bool security_shield_data_candidate(const uint8_t *bytes,
-                                           uint16_t length)
-{
-    static const uint8_t eapol_snap[] = {
-        0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e
-    };
-    if (bytes == NULL || length < 24U + sizeof(eapol_snap) ||
-        (bytes[0] & 0x0fU) != 0x08U ||
-        (bytes[0] & 0x40U) != 0U ||
-        (bytes[1] & 0x44U) != 0U ||
-        (bytes[1] & 0x03U) == 0x03U ||
-        (bytes[22] & 0x0fU) != 0U)
-        return false;
-
-    size_t header_length = 24U;
-    if ((bytes[0] & 0x80U) != 0U) {
-        if (length < 26U || (bytes[24] & 0x80U) != 0U) return false;
-        header_length += 2U;
-        if ((bytes[1] & 0x80U) != 0U) header_length += 4U;
-    }
-    return header_length <= length &&
-        length - header_length >= sizeof(eapol_snap) &&
-        memcmp(bytes + header_length, eapol_snap, sizeof(eapol_snap)) == 0;
-}
-
-static bool security_shield_submit(wifi_security_runtime_t *runtime,
-    uint32_t generation, const uint8_t *bytes, uint16_t length,
-    uint64_t timestamp_us, int8_t rssi, uint8_t channel)
-{
-    wifi_security_runtime_status_t status;
-    wifi_security_runtime_get_status(runtime, &status);
-    if (status.module != WIFI_SECURITY_MODULE_SHIELD)
-        return wifi_security_runtime_submit(runtime, generation, bytes, length,
-                                             timestamp_us, rssi, channel);
-    if (length < 24) return false;
-    uint8_t fc = bytes[0];
-    detector_event_kind_t kind;
-    size_t minimum;
-    if ((fc & 0x0cU) == 0x08U) {
-        if (!security_shield_data_candidate(bytes, length)) return true;
-        return wifi_security_runtime_submit(runtime, generation, bytes, length,
-                                             timestamp_us, rssi, channel);
-    }
-    /* SAE authentication is a full-frame protocol candidate, never duplicated
-     * in the compact Auth lane. All semantic protocol parsing stays in worker. */
-    if (fc == 0xb0) {
-        /* Match wifi_security_decode's management Order/HT-Control offset.
-         * Two algorithm bytes are enough; the worker reports short SAE bodies. */
-        size_t body_offset = (bytes[1] & 0x80U) != 0 ? 28U : 24U;
-        if (length >= body_offset + 2U &&
-            bytes[body_offset] == 3 && bytes[body_offset + 1U] == 0)
-            return wifi_security_runtime_submit(runtime, generation, bytes, length,
-                                                 timestamp_us, rssi, channel);
-    }
-    switch (fc) {
-    case 0xc0: kind = DETECTOR_EVENT_DEAUTH; minimum = 26; break;
-    case 0xa0: kind = DETECTOR_EVENT_DISASSOC; minimum = 26; break;
-    case 0xb0: kind = DETECTOR_EVENT_AUTH; minimum = 30; break;
-    case 0x00: kind = DETECTOR_EVENT_ASSOC; minimum = 28; break;
-    case 0x20: kind = DETECTOR_EVENT_REASSOC; minimum = 34; break;
-    case 0x80:
-    case 0x50:
-    case 0xd0: {
-        csa_event_t observation;
-        /* Only complete short announcements can be classified and preserved in
-         * 64 raw bytes. Longer candidates retain their original frame for the
-         * worker, including CSA IEs beyond the prefix and Trust/WPS evidence.
-         * No synthesized frames and no duplicate queue ownership. */
-        if (length <= WIFI_SHIELD_COMPACT_BYTES &&
-            csa_parse(bytes, length, channel, rssi, &observation)) {
-            kind = DETECTOR_EVENT_CSA;
-            minimum = 24;
-            break;
-        }
-        return wifi_security_runtime_submit(runtime, generation, bytes, length,
-                                             timestamp_us, rssi, channel);
-    }
-    default: return false;
-    }
-    if (length < minimum) return false;
-    wifi_shield_compact_event_t event = {0};
-    event.kind = security_shield_kind(kind);
-    event.generation = generation;
-    event.length = length < WIFI_SHIELD_COMPACT_BYTES ? length : WIFI_SHIELD_COMPACT_BYTES;
-    memcpy(event.bytes, bytes, event.length);
-    memcpy(event.bssid, bytes + 16, 6);
-    /* The worker validates direction/identity; preserve the observed peer. */
-    memcpy(event.station, memcmp(bytes + 10, bytes + 16, 6) == 0 ? bytes + 4 : bytes + 10, 6);
-    event.channel = channel;
-    event.rssi = rssi;
-    event.rx_us = (int64_t)timestamp_us;
-    return wifi_security_runtime_submit_compact(runtime, &event);
 }
 
 static void wifi_security_promiscuous_callback(void *buffer,
@@ -1529,7 +1192,7 @@ static void wifi_security_promiscuous_callback(void *buffer,
             &observation);
         return;
     }
-    (void)security_shield_submit(security_platform.runtime,
+    (void)wifi_security_runtime_submit(security_platform.runtime,
         security_platform.callback_generation, packet->payload,
         (uint16_t)(packet->rx_ctrl.sig_len - 4U),
         (uint64_t)esp_timer_get_time(),
@@ -1542,7 +1205,6 @@ static void security_worker(void *context)
     for (;;) {
         size_t drained = wifi_security_runtime_drain_bounded(
             runtime, WIFI_SECURITY_POOL_SLOTS);
-        wifi_shield_worker_poll();
         wifi_security_session_config_t *config = &security_platform.session.config;
         if (config->worker_poll != NULL)
             config->worker_poll(config->context);
@@ -1576,9 +1238,7 @@ static bool security_baseline_idle(void *context)
     /* The probe covers published legacy tasks and uncertain driver activity;
      * it does not reject the SECURITY_MONITOR reservation we just acquired. */
     const char *reason = analyzer_host_busy_reason();
-    return reason == NULL ||
-        (security_platform.baseline_module == WIFI_SECURITY_MODULE_DEAUTH_V2 &&
-         strcmp(reason, "wifi_connected") == 0);
+    return reason == NULL;
 }
 
 static bool security_lease_mark(void *context, uint32_t generation)
@@ -1817,8 +1477,7 @@ static void security_lifecycle_release(bool failed)
     if (!security_platform.session.active) {
         memset(&security_platform.report_config, 0, sizeof(security_platform.report_config));
         atomic_store_explicit(&security_platform.phase,
-            security_platform.shield_scan_reserved ? SECURITY_PHASE_STOPPING :
-                                                     SECURITY_PHASE_IDLE,
+            SECURITY_PHASE_IDLE,
             memory_order_release);
     } else if (failed)
         atomic_store_explicit(&security_platform.phase, SECURITY_PHASE_STOPPING, memory_order_release);
@@ -1858,218 +1517,27 @@ static bool wifi_security_platform_init(void)
     return security_platform.initialized;
 }
 
-static bool security_release_shield_reservation(uint32_t generation)
-{
-    janos_radio_owner_t reserved_owner =
-        security_platform.shield_scan_module == WIFI_SECURITY_MODULE_SHIELD ?
-            JANOS_RADIO_OWNER_SHIELD : JANOS_RADIO_OWNER_SECURITY_MONITOR;
-    janos_radio_lease_snapshot_t snapshot =
-        janos_radio_lease_snapshot(&janos_radio_lease);
-    if (snapshot.owner == JANOS_RADIO_OWNER_NONE)
-        return snapshot.state == JANOS_RADIO_LEASE_IDLE &&
-               snapshot.generation == 0U;
-    if (snapshot.owner != reserved_owner ||
-        snapshot.generation != generation) return false;
-    bool begun = janos_radio_lease_begin_cleanup(
-        &janos_radio_lease, reserved_owner, generation);
-    bool released = begun && janos_radio_lease_finish_cleanup(
-        &janos_radio_lease, reserved_owner, generation, true);
-    if (!released && begun)
-        (void)janos_radio_lease_finish_cleanup(
-            &janos_radio_lease, reserved_owner, generation, false);
-    return released;
-}
-
-static void security_clear_shield_reservation(void)
-{
-    security_platform.shield_scan_reserved = false;
-    security_platform.shield_scan_generation = 0U;
-    security_platform.shield_scan_module = WIFI_SECURITY_MODULE_NONE;
-}
-
 wifi_security_session_result_t wifi_security_runtime_platform_start(
     const wifi_security_session_config_t *config)
 {
-    if (!security_platform.initialized || config == NULL || config->uncertainty == NULL)
+    if (!security_platform.initialized || config == NULL ||
+        config->uncertainty == NULL)
         return WIFI_SECURITY_SESSION_INVALID;
-    /* Console admission releases its mutex before invoking handlers. This gate
-     * serializes lifecycle operations without ever blocking callback submit. */
+    /* The lifecycle mutex serializes start and stop outside the RX callback. */
     (void)security_lifecycle_take(true, 0, config, NULL);
-    if (security_platform.session.active ||
-        (security_platform.shield_scan_reserved &&
-         config->module != security_platform.shield_scan_module)) {
+    if (security_platform.session.active) {
         security_lifecycle_release(false);
         return WIFI_SECURITY_SESSION_BUSY;
     }
-    security_platform.owner = config->module == WIFI_SECURITY_MODULE_SHIELD ?
-        JANOS_RADIO_OWNER_SHIELD : JANOS_RADIO_OWNER_SECURITY_MONITOR;
-    wifi_security_session_config_t effective = *config;
-    if (config->module == WIFI_SECURITY_MODULE_SHIELD)
-        effective.initial_channel = security_platform.shield_staged_channel;
-    bool continuing_reservation = security_platform.shield_scan_reserved &&
-        config->module == security_platform.shield_scan_module;
-    uint32_t reserved_generation =
-        security_platform.shield_scan_generation;
-    security_platform.baseline_module = config->module;
-    wifi_security_session_result_t result =
-        continuing_reservation ?
-        wifi_security_session_start_reserved(
-            &security_platform.session, &effective,
-            reserved_generation, 5000) :
-        wifi_security_session_start(&security_platform.session, &effective, 5000);
-    security_platform.baseline_module = WIFI_SECURITY_MODULE_NONE;
-    if (continuing_reservation) {
-        bool adopted = security_platform.session.active &&
-            security_platform.session.generation == reserved_generation;
-        if (adopted ||
-            security_release_shield_reservation(reserved_generation)) {
-            security_clear_shield_reservation();
-        } else {
-            /* The exact PREPARING owner/generation remains retained and
-             * quarantined for a later abort retry. Never erase its identity. */
-            result = WIFI_SECURITY_SESSION_CLEANUP_FAILED;
-        }
-    }
+    security_platform.owner = JANOS_RADIO_OWNER_SECURITY_MONITOR;
+    wifi_security_session_result_t result = wifi_security_session_start(
+        &security_platform.session, config, 5000);
     security_report_t report = security_platform.deferred_report;
     security_lifecycle_release(result != WIFI_SECURITY_SESSION_OK);
     security_emit_report(&report);
-    if (!security_platform.session.active &&
-        !security_platform.shield_scan_reserved)
+    if (!security_platform.session.active)
         security_platform.owner = JANOS_RADIO_OWNER_NONE;
     return result;
-}
-
-static bool security_lifecycle_try_take(unsigned phase)
-{
-    if (!security_platform.initialized || security_platform.lifecycle == NULL)
-        return false;
-    portENTER_CRITICAL(&security_platform.phase_lock);
-    bool acquired = xSemaphoreTake(security_platform.lifecycle, 0) == pdTRUE;
-    if (acquired)
-        atomic_store_explicit(&security_platform.phase, phase,
-                              memory_order_release);
-    portEXIT_CRITICAL(&security_platform.phase_lock);
-    return acquired;
-}
-
-static void security_lifecycle_give_reserved(bool retained)
-{
-    portENTER_CRITICAL(&security_platform.phase_lock);
-    unsigned phase = retained ? SECURITY_PHASE_STOPPING :
-        (security_platform.session.active ? SECURITY_PHASE_OPEN_COMMITTED :
-                                            SECURITY_PHASE_IDLE);
-    atomic_store_explicit(&security_platform.phase, phase, memory_order_release);
-    xSemaphoreGive(security_platform.lifecycle);
-    portEXIT_CRITICAL(&security_platform.phase_lock);
-}
-
-static bool wifi_security_platform_reserve_scan_module(
-    wifi_security_module_t module)
-{
-    if (module != WIFI_SECURITY_MODULE_SHIELD &&
-        module != WIFI_SECURITY_MODULE_DEAUTH_V2) return false;
-    if (!security_lifecycle_try_take(SECURITY_PHASE_STARTING)) return false;
-    bool reserved = false;
-    bool retained = false;
-    if (!security_platform.session.active &&
-        !security_platform.shield_scan_reserved) {
-        janos_radio_owner_t reserved_owner =
-            module == WIFI_SECURITY_MODULE_SHIELD ?
-                JANOS_RADIO_OWNER_SHIELD : JANOS_RADIO_OWNER_SECURITY_MONITOR;
-        security_platform.owner = reserved_owner;
-        uint32_t generation = 0U;
-        reserved = janos_radio_lease_acquire(
-            &janos_radio_lease, reserved_owner, &generation) ==
-            JANOS_RADIO_LEASE_OK;
-        security_platform.baseline_module = module;
-        if (reserved && !security_baseline_idle(NULL)) {
-            bool begun = janos_radio_lease_begin_cleanup(
-                &janos_radio_lease, reserved_owner, generation);
-            bool released = begun && janos_radio_lease_finish_cleanup(
-                &janos_radio_lease, reserved_owner, generation, true);
-            retained = !released;
-            if (retained && begun) {
-                (void)janos_radio_lease_finish_cleanup(
-                    &janos_radio_lease, reserved_owner, generation,
-                    false);
-            }
-            reserved = false;
-        }
-        security_platform.baseline_module = WIFI_SECURITY_MODULE_NONE;
-        if (reserved || retained) {
-            security_platform.shield_scan_reserved = true;
-            security_platform.shield_scan_generation = generation;
-            security_platform.shield_scan_module = module;
-        } else {
-            security_platform.owner = JANOS_RADIO_OWNER_NONE;
-        }
-    }
-    security_lifecycle_give_reserved(reserved || retained);
-    return reserved;
-}
-
-static bool wifi_security_platform_abort_scan_module(
-    wifi_security_module_t module, uint32_t timeout_ms)
-{
-    (void)timeout_ms;
-    if (!security_platform.shield_scan_reserved) return true;
-    if (security_platform.shield_scan_module != module) return false;
-    if (!security_lifecycle_try_take(SECURITY_PHASE_STOPPING)) return false;
-    uint32_t generation = security_platform.shield_scan_generation;
-    bool released = security_release_shield_reservation(generation);
-    if (released) {
-        security_clear_shield_reservation();
-        security_platform.owner = JANOS_RADIO_OWNER_NONE;
-    }
-    security_lifecycle_give_reserved(!released);
-    return released;
-}
-
-static bool wifi_security_platform_reserve_shield_scan(void)
-{
-    return wifi_security_platform_reserve_scan_module(
-        WIFI_SECURITY_MODULE_SHIELD);
-}
-
-static bool wifi_security_platform_abort_shield_scan(uint32_t timeout_ms)
-{
-    return wifi_security_platform_abort_scan_module(
-        WIFI_SECURITY_MODULE_SHIELD, timeout_ms);
-}
-
-static bool wifi_security_runtime_platform_quiesce(uint32_t timeout_ms)
-{
-    if (!security_platform.initialized) return true;
-    uint64_t started = security_monotonic_us(NULL);
-    wifi_security_session_config_t pending = {0};
-    if (!security_lifecycle_take(false,
-            started + (uint64_t)timeout_ms * 1000U, NULL, &pending))
-        return false;
-    uint64_t elapsed_ms = (security_monotonic_us(NULL) - started) / 1000U;
-    uint32_t remaining = elapsed_ms < timeout_ms ?
-        timeout_ms - (uint32_t)elapsed_ms : 0U;
-    bool quiet = wifi_security_session_quiesce(
-        &security_platform.session, remaining) == WIFI_SECURITY_SESSION_OK;
-    security_report_t report = security_platform.deferred_report;
-    security_lifecycle_release(!quiet);
-    security_emit_report(&report);
-    return quiet;
-}
-
-static bool wifi_security_runtime_platform_finish_cleanup(uint32_t timeout_ms)
-{
-    (void)timeout_ms;
-    if (!security_platform.initialized) return true;
-    wifi_security_session_config_t pending = {0};
-    if (!security_lifecycle_take(false, security_monotonic_us(NULL),
-                                 NULL, &pending)) return false;
-    bool finished = wifi_security_session_finish_cleanup(
-        &security_platform.session) == WIFI_SECURITY_SESSION_OK;
-    security_report_t report = security_platform.deferred_report;
-    security_lifecycle_release(!finished);
-    security_emit_report(&report);
-    if (finished) security_platform.owner = JANOS_RADIO_OWNER_NONE;
-    return finished;
 }
 
 bool wifi_security_runtime_stop(uint32_t timeout_ms)
@@ -3071,924 +2539,6 @@ static volatile bool g_scan_done = false;
 static StaticSemaphore_t g_scan_results_mutex_storage;
 static SemaphoreHandle_t g_scan_results_mutex = NULL;
 static bool g_scan_records_valid = false;
-
-#define WIFI_SHIELD_JOURNAL_QUEUE_DEPTH 32U
-#define WIFI_SHIELD_JOURNAL_STACK_BYTES 8192U
-#define WIFI_SHIELD_OUTPUT_QUEUE_DEPTH 8U
-#define WIFI_SHIELD_OUTPUT_STACK_BYTES 4096U
-#define WIFI_SHIELD_OUTPUT_TASK_STACK_DEPTH \
-    (WIFI_SHIELD_OUTPUT_STACK_BYTES / sizeof(StackType_t))
-#define WIFI_SHIELD_PRESENTATION_STACK_BYTES 4096U
-#define WIFI_SHIELD_PRESENTATION_TASK_STACK_DEPTH \
-    (WIFI_SHIELD_PRESENTATION_STACK_BYTES / sizeof(StackType_t))
-typedef struct {
-    uint16_t length;
-    char bytes[WIFI_SHIELD_LINE_MAX];
-} wifi_shield_output_record_t;
-
-static wifi_shield_state_t *wifi_shield_state_storage;
-static wifi_shield_compact_event_t *wifi_shield_event_ring;
-static wifi_shield_output_record_t *wifi_shield_output_queue_buffer;
-static StackType_t *wifi_shield_output_task_stack;
-static wifi_shield_journal_record_t *wifi_shield_journal_queue_buffer;
-static StackType_t *wifi_shield_journal_task_stack;
-static StaticQueue_t wifi_shield_journal_queue_storage;
-static QueueHandle_t wifi_shield_journal_queue;
-static StaticTask_t wifi_shield_journal_task_storage;
-static TaskHandle_t wifi_shield_journal_task_handle;
-static StaticSemaphore_t wifi_shield_journal_done_storage;
-static SemaphoreHandle_t wifi_shield_journal_done;
-static portMUX_TYPE wifi_shield_journal_mux = portMUX_INITIALIZER_UNLOCKED;
-static wifi_shield_journal_platform_t *wifi_shield_journal_platform;
-static void *wifi_shield_retained_storage;
-static StaticQueue_t wifi_shield_output_queue_storage;
-static QueueHandle_t wifi_shield_output_queue;
-static StaticTask_t wifi_shield_output_task_storage;
-static TaskHandle_t wifi_shield_output_task_handle;
-static StaticSemaphore_t wifi_shield_output_mutex_storage;
-static SemaphoreHandle_t wifi_shield_output_mutex;
-static StaticSemaphore_t wifi_shield_state_mutex_storage;
-static SemaphoreHandle_t wifi_shield_state_mutex;
-static StaticSemaphore_t wifi_shield_radio_mutex_storage;
-static SemaphoreHandle_t wifi_shield_radio_mutex;
-static StaticSemaphore_t wifi_shield_profile_mutex_storage;
-static SemaphoreHandle_t wifi_shield_profile_mutex;
-static StaticSemaphore_t wifi_shield_output_done_storage;
-static SemaphoreHandle_t wifi_shield_output_done;
-static wifi_shield_output_platform_t wifi_shield_output_platform;
-static atomic_bool wifi_shield_output_stop = ATOMIC_VAR_INIT(false);
-static bool wifi_shield_output_failed_token;
-static StackType_t *wifi_shield_presentation_task_stack;
-static StaticTask_t wifi_shield_presentation_task_storage;
-static TaskHandle_t wifi_shield_presentation_task_handle;
-static atomic_bool wifi_shield_presentation_monitor = ATOMIC_VAR_INIT(false);
-static const wifi_trust_store_ops_t wifi_trust_readonly_storage_ops;
-
-static void *feature_psram_aligned_calloc(size_t alignment, size_t count,
-                                         size_t size, uint32_t capabilities);
-static void feature_psram_free(void *memory);
-
-/* Shield journal ESP-IDF adapters: only the dedicated writer enters store hooks. */
-static esp_err_t init_sd_card(void);
-static bool sd_mkdir_recursive(const char *path);
-static bool sd_sync_checked(void);
-static void (*wifi_shield_journal_writer_entry)(void *);
-static void *wifi_shield_journal_writer_argument;
-
-static void wifi_shield_journal_lock(void *context)
-{
-    (void)context;
-    portENTER_CRITICAL(&wifi_shield_journal_mux);
-}
-static void wifi_shield_journal_unlock(void *context)
-{
-    (void)context;
-    portEXIT_CRITICAL(&wifi_shield_journal_mux);
-}
-static bool wifi_shield_journal_queue_send(
-    void *context, const wifi_shield_journal_record_t *record)
-{
-    (void)context;
-    return xQueueSend(wifi_shield_journal_queue, record, 0U) == pdTRUE;
-}
-static bool wifi_shield_journal_queue_receive(
-    void *context, wifi_shield_journal_record_t *record)
-{
-    (void)context;
-    return xQueueReceive(wifi_shield_journal_queue, record, 0U) == pdTRUE;
-}
-static void wifi_shield_journal_task(void *context)
-{
-    (void)context;
-    wifi_shield_journal_writer_entry(wifi_shield_journal_writer_argument);
-    xSemaphoreGive(wifi_shield_journal_done);
-    /* The joining owner deletes this task before freeing its stack. */
-    for (;;) vTaskSuspend(NULL);
-}
-static bool wifi_shield_journal_task_start(void *context,
-    void (*entry)(void *), void *argument, void *stack, size_t stack_bytes)
-{
-    (void)context;
-    if (wifi_shield_journal_task_handle != NULL ||
-        stack != wifi_shield_journal_task_stack ||
-        stack_bytes != WIFI_SHIELD_JOURNAL_STACK_BYTES) return false;
-    if (wifi_shield_journal_done == NULL)
-        wifi_shield_journal_done = xSemaphoreCreateBinaryStatic(
-            &wifi_shield_journal_done_storage);
-    if (wifi_shield_journal_done == NULL) return false;
-    (void)xSemaphoreTake(wifi_shield_journal_done, 0U);
-    wifi_shield_journal_writer_entry = entry;
-    wifi_shield_journal_writer_argument = argument;
-    /* ESP-IDF's xTaskCreateStatic stack depth is in bytes. */
-    wifi_shield_journal_task_handle = xTaskCreateStatic(wifi_shield_journal_task,
-        "shield_journal", stack_bytes, NULL, 3,
-        wifi_shield_journal_task_stack, &wifi_shield_journal_task_storage);
-    return wifi_shield_journal_task_handle != NULL;
-}
-static void wifi_shield_journal_task_wake(void *context)
-{
-    /* Bounded polling avoids a notification racing task deletion at shutdown. */
-    (void)context;
-}
-static void wifi_shield_journal_task_wait(void *context)
-{
-    (void)context;
-    vTaskDelay(1U);
-}
-static bool wifi_shield_journal_task_join(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    if (wifi_shield_journal_task_handle == NULL) return true;
-    TickType_t ticks = timeout_ms == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
-    if (xSemaphoreTake(wifi_shield_journal_done, ticks) != pdTRUE) return false;
-    vTaskDelete(wifi_shield_journal_task_handle);
-    wifi_shield_journal_task_handle = NULL;
-    wifi_shield_journal_writer_entry = NULL;
-    wifi_shield_journal_writer_argument = NULL;
-    return true;
-}
-static bool wifi_shield_journal_gps_time(void *context, uint64_t *epoch_ms,
-                                         uint32_t *uncertainty_ms)
-{
-    (void)context;
-    *epoch_ms = 0U;
-    *uncertainty_ms = 0U;
-    if (!g_gps_clock_synced) return false;
-    time_t now = time(NULL);
-    if (now <= 0 || (uint64_t)now > UINT64_MAX / 1000U) return false;
-    *epoch_ms = (uint64_t)now * 1000U;
-    /* time(NULL) exposes whole seconds, so the conservative sub-second bound
-     * is one full second even when the trusted GPS RMC clock is synchronized. */
-    *uncertainty_ms = 1000U;
-    return true;
-}
-static bool wifi_shield_journal_mount(void *context)
-{
-    (void)context;
-    return init_sd_card() == ESP_OK;
-}
-static bool wifi_shield_journal_mkdir(void *context, const char *path)
-{
-    (void)context;
-    return sd_mkdir_recursive(path);
-}
-static void *wifi_shield_journal_open(void *context, const char *path)
-{
-    (void)context;
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (fd < 0) return NULL;
-    FILE *file = fdopen(fd, "wb");
-    if (file == NULL) { close(fd); return NULL; }
-    /* Keep buffering bounded; the queue and encoder already batch whole lines. */
-    if (setvbuf(file, NULL, _IONBF, 0) != 0) { fclose(file); return NULL; }
-    return file;
-}
-static void *wifi_shield_journal_open_replace(void *context, const char *path)
-{
-    (void)context;
-    FILE *file = fopen(path, "wb");
-    if (file == NULL) return NULL;
-    if (setvbuf(file, NULL, _IONBF, 0) != 0) {
-        fclose(file);
-        return NULL;
-    }
-    return file;
-}
-static size_t wifi_shield_journal_write(void *context, void *handle,
-                                        const char *line, size_t length)
-{
-    (void)context;
-    return fwrite(line, 1U, length, handle);
-}
-static bool wifi_shield_journal_flush(void *context, void *handle)
-{
-    (void)context;
-    return fflush(handle) == 0;
-}
-static bool wifi_shield_journal_file_sync(void *context, void *handle)
-{
-    (void)context;
-    return fsync(fileno(handle)) == 0;
-}
-static bool wifi_shield_journal_close(void *context, void *handle)
-{
-    (void)context;
-    return fclose(handle) == 0;
-}
-static bool wifi_shield_journal_sync(void *context)
-{
-    (void)context;
-    return sd_sync_checked();
-}
-static bool wifi_shield_journal_rename(void *context, const char *from, const char *to)
-{
-    (void)context;
-    struct stat existing;
-    if (stat(to, &existing) == 0 || errno != ENOENT) return false;
-    /* ESP-IDF 6.0.1 vfs_fat_rename directly calls f_rename under its VFS lock;
-     * FatFs refuses an existing destination. Never unlink an earlier journal. */
-    return rename(from, to) == 0;
-}
-static bool wifi_shield_journal_rename_replace(
-    void *context, const char *from, const char *to)
-{
-    (void)context;
-    struct stat existing;
-    if (stat(to, &existing) == 0) {
-        /* This hook is used only for the disposable latest-session pointer;
-         * evidence JSONL and unique summaries always use no-replace rename. */
-        if (remove(to) != 0) return false;
-    } else if (errno != ENOENT) {
-        return false;
-    }
-    return rename(from, to) == 0;
-}
-/* Task 7 invokes this once for each accepted session and uses platform
- * submit/status/ack/drain/finish above. Starting the radio does not depend on SD. */
-static bool wifi_shield_journal_session_start(
-    uint32_t boot_id, uint32_t session_id, uint64_t quota_bytes,
-    const wifi_shield_summary_metadata_t *metadata)
-{
-    if (wifi_shield_journal_queue == NULL || wifi_shield_journal_queue_buffer == NULL ||
-        wifi_shield_journal_task_stack == NULL) return false;
-    const wifi_shield_journal_platform_hooks_t hooks = {
-        .lock = wifi_shield_journal_lock, .unlock = wifi_shield_journal_unlock,
-        .queue_send = wifi_shield_journal_queue_send,
-        .queue_receive = wifi_shield_journal_queue_receive,
-        .task_start = wifi_shield_journal_task_start, .task_wake = wifi_shield_journal_task_wake,
-        .task_wait = wifi_shield_journal_task_wait, .task_join = wifi_shield_journal_task_join,
-        .gps_epoch_ms = wifi_shield_journal_gps_time,
-    };
-    const wifi_shield_journal_store_hooks_t store_hooks = {
-        .mount = wifi_shield_journal_mount, .mkdir = wifi_shield_journal_mkdir,
-        .open_exclusive = wifi_shield_journal_open, .write = wifi_shield_journal_write,
-        .flush = wifi_shield_journal_flush, .fsync_file = wifi_shield_journal_file_sync,
-        .close = wifi_shield_journal_close, .sync_sd = wifi_shield_journal_sync,
-        .rename_no_replace = wifi_shield_journal_rename,
-        .open_replace = wifi_shield_journal_open_replace,
-        .rename_replace = wifi_shield_journal_rename_replace,
-    };
-    if (wifi_shield_journal_platform == NULL) return false;
-    return wifi_shield_journal_platform_start(wifi_shield_journal_platform,
-        &hooks, &store_hooks, metadata, boot_id, session_id, quota_bytes,
-        wifi_shield_journal_queue_buffer, WIFI_SHIELD_JOURNAL_QUEUE_DEPTH,
-        wifi_shield_journal_task_stack, WIFI_SHIELD_JOURNAL_STACK_BYTES);
-}
-static uint32_t wifi_shield_journal_boot_id(void *context)
-{
-    (void)context;
-    static uint32_t boot_id;
-    if (boot_id == 0U) {
-        boot_id = esp_random();
-        if (boot_id == 0U) boot_id = 1U;
-    }
-    return boot_id;
-}
-static bool wifi_shield_journal_start_adapter(
-    void *context, uint32_t boot_id, uint32_t session_id,
-    uint64_t quota_bytes, const wifi_shield_summary_metadata_t *metadata)
-{
-    (void)context;
-    return wifi_shield_journal_session_start(
-        boot_id, session_id, quota_bytes, metadata);
-}
-static bool wifi_shield_journal_submit_adapter(
-    void *context, const wifi_shield_journal_record_t *record)
-{
-    (void)context;
-    return wifi_shield_journal_platform_submit(
-        wifi_shield_journal_platform, record);
-}
-static wifi_shield_journal_status_t wifi_shield_journal_status_adapter(
-    void *context)
-{
-    (void)context;
-    return wifi_shield_journal_platform_status(
-        wifi_shield_journal_platform);
-}
-static void wifi_shield_journal_ack_adapter(void *context)
-{
-    (void)context;
-    wifi_shield_journal_platform_acknowledge_degraded(
-        wifi_shield_journal_platform);
-}
-static bool wifi_shield_journal_drain_adapter(
-    void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    int64_t started_us = esp_timer_get_time();
-    uint64_t budget_us = (uint64_t)timeout_ms * UINT64_C(1000);
-    for (;;) {
-        if (wifi_shield_journal_platform_drain(
-                wifi_shield_journal_platform)) return true;
-        int64_t now_us = esp_timer_get_time();
-        if (timeout_ms == 0U || now_us < started_us ||
-            (uint64_t)(now_us - started_us) >= budget_us) return false;
-        vTaskDelay(1U);
-    }
-}
-static bool wifi_shield_journal_finish_adapter(
-    void *context, bool clean, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_shield_journal_platform_finish(
-        wifi_shield_journal_platform, clean, timeout_ms);
-}
-/* End Shield journal ESP-IDF adapters */
-
-static wifi_shield_storage_destinations_t wifi_shield_storage_destinations(void)
-{
-    wifi_shield_storage_destinations_t destinations = {
-        .state = &wifi_shield_state_storage,
-        .event_ring = &wifi_shield_event_ring,
-        .output_queue = &wifi_shield_output_queue_buffer,
-        .publisher_stack = &wifi_shield_output_task_stack,
-        .journal_queue = &wifi_shield_journal_queue_buffer,
-        .journal_stack = &wifi_shield_journal_task_stack,
-        .journal_platform = &wifi_shield_journal_platform,
-    };
-    return destinations;
-}
-
-static wifi_shield_storage_layout_t wifi_shield_storage_layout(void)
-{
-    wifi_shield_storage_layout_t layout = {
-        .state_bytes = wifi_shield_state_size(),
-        .event_capacity = WIFI_SHIELD_COMPACT_EVENT_CAPACITY,
-        .event_size = sizeof(*wifi_shield_event_ring),
-        .output_records = WIFI_SHIELD_OUTPUT_QUEUE_DEPTH,
-        .output_record_size = sizeof(*wifi_shield_output_queue_buffer),
-        .publisher_stack_bytes = WIFI_SHIELD_OUTPUT_STACK_BYTES,
-        .journal_records = WIFI_SHIELD_JOURNAL_QUEUE_DEPTH,
-        .journal_record_size = sizeof(*wifi_shield_journal_queue_buffer),
-        .journal_stack_bytes = WIFI_SHIELD_JOURNAL_STACK_BYTES,
-        .journal_platform_bytes = sizeof(*wifi_shield_journal_platform),
-        .alignment = portBYTE_ALIGNMENT,
-        .spiram_capability = MALLOC_CAP_SPIRAM,
-        .byte_capability = MALLOC_CAP_8BIT,
-    };
-    return layout;
-}
-
-static bool wifi_shield_storage_create_queue(
-    void *context, wifi_shield_storage_queue_role_t role,
-    void *buffer, size_t records, size_t record_size)
-{
-    (void)context;
-    if (role == WIFI_SHIELD_STORAGE_QUEUE_JOURNAL) {
-        if (buffer != NULL && records == WIFI_SHIELD_JOURNAL_QUEUE_DEPTH &&
-            record_size == sizeof(wifi_shield_journal_record_t))
-            wifi_shield_journal_queue = xQueueCreateStatic(records, record_size,
-                buffer, &wifi_shield_journal_queue_storage);
-        if (wifi_shield_journal_queue != NULL) return true;
-        /* The bundle will wipe/release both buffers after this return. */
-        if (wifi_shield_output_queue != NULL) vQueueDelete(wifi_shield_output_queue);
-        wifi_shield_output_queue = NULL;
-        return false;
-    }
-    if (role != WIFI_SHIELD_STORAGE_QUEUE_OUTPUT || buffer == NULL ||
-        records != WIFI_SHIELD_OUTPUT_QUEUE_DEPTH ||
-        record_size != sizeof(wifi_shield_output_record_t)) return false;
-    wifi_shield_output_queue = xQueueCreateStatic(
-        records, record_size, buffer, &wifi_shield_output_queue_storage);
-    return wifi_shield_output_queue != NULL;
-}
-
-static bool wifi_shield_storage_acquire(void *context, size_t state_bytes,
-                                        void **state_storage)
-{
-    (void)context;
-    if (state_storage == NULL || *state_storage != NULL ||
-        state_bytes != wifi_shield_state_size() ||
-        wifi_shield_state_storage != NULL || wifi_shield_event_ring != NULL ||
-        wifi_shield_output_queue_buffer != NULL ||
-        wifi_shield_output_task_stack != NULL ||
-        wifi_shield_journal_queue_buffer != NULL ||
-        wifi_shield_journal_task_stack != NULL ||
-        wifi_shield_journal_platform != NULL) return false;
-    wifi_shield_storage_destinations_t destinations =
-        wifi_shield_storage_destinations();
-    wifi_shield_storage_layout_t layout = wifi_shield_storage_layout();
-    if (!wifi_shield_storage_bundle_acquire(
-            &destinations, &layout, feature_psram_aligned_calloc,
-            feature_psram_free, wifi_shield_storage_create_queue, NULL))
-        return false;
-    *state_storage = wifi_shield_state_storage;
-    return true;
-}
-
-static void wifi_shield_storage_release(void *context, void **state_storage,
-                                        size_t state_bytes)
-{
-    (void)context;
-    if (state_storage == NULL || state_bytes != wifi_shield_state_size()) return;
-    /* A false detach means the shared runtime can still dereference the ring.
-     * Fail closed instead of freeing storage underneath it. */
-    if (!wifi_security_runtime_detach_compact(security_platform.runtime)) abort();
-    /* A void release cannot report a pending writer: join before releasing its
-     * PSRAM. Task 7 normally finishes earlier with a bounded timeout. SD status
-     * never changes the radio cleanup result. */
-    if (!wifi_shield_journal_platform_finish(wifi_shield_journal_platform,
-                                             false, UINT32_MAX)) abort();
-    if (wifi_shield_journal_queue != NULL) vQueueDelete(wifi_shield_journal_queue);
-    wifi_shield_journal_queue = NULL;
-    if (wifi_shield_output_queue != NULL) vQueueDelete(wifi_shield_output_queue);
-    wifi_shield_output_queue = NULL;
-    wifi_shield_storage_destinations_t destinations =
-        wifi_shield_storage_destinations();
-    wifi_shield_storage_layout_t layout = wifi_shield_storage_layout();
-    wifi_shield_storage_bundle_release(
-        &destinations, &layout, feature_psram_free);
-    *state_storage = NULL;
-}
-
-static void wifi_shield_copy_target(wifi_shield_target_t *target,
-                                    const wifi_ap_record_t *record)
-{
-    memset(target, 0, sizeof(*target));
-    memcpy(target->bssid, record->bssid, sizeof(target->bssid));
-    target->channel = record->primary;
-    target->wpa2_psk_ccmp =
-        record->authmode == WIFI_AUTH_WPA2_PSK &&
-        record->pairwise_cipher == WIFI_CIPHER_TYPE_CCMP;
-    for (size_t i = 0U; i < sizeof(target->ssid) - 1U && record->ssid[i] != 0U; ++i) {
-        unsigned char byte = record->ssid[i];
-        target->ssid[i] = byte >= 0x20U && byte <= 0x7eU ? (char)byte : '?';
-    }
-}
-
-static bool wifi_shield_scan_all(void *context, wifi_shield_target_t *targets,
-                                 size_t capacity, size_t *count)
-{
-    (void)context;
-    if (targets == NULL || count == NULL || capacity < MAX_AP_CNT ||
-        !security_platform.shield_scan_reserved ||
-        g_scan_results_mutex == NULL) return false;
-    wifi_scan_config_t scan = {0};
-    if (analyzer_host_prepare_wifi() != ESP_OK ||
-        esp_wifi_scan_start(&scan, true) != ESP_OK ||
-        xSemaphoreTake(g_scan_results_mutex, pdMS_TO_TICKS(5000U)) != pdTRUE)
-        return false;
-    uint16_t found = MAX_AP_CNT;
-    g_scan_records_valid = false;
-    esp_err_t result = esp_wifi_scan_get_ap_records(&found, g_scan_results);
-    if (result == ESP_OK) {
-        g_scan_count = found;
-        g_scan_done = true;
-        g_scan_records_valid = found != 0U;
-        for (size_t i = 0U; i < found; ++i)
-            wifi_shield_copy_target(&targets[i], &g_scan_results[i]);
-    } else {
-        g_scan_count = 0U;
-        g_scan_done = false;
-    }
-    xSemaphoreGive(g_scan_results_mutex);
-    *count = result == ESP_OK ? found : 0U;
-    return result == ESP_OK && found != 0U;
-}
-
-static bool wifi_shield_scan_snapshot(void *context, const size_t *indices,
-                                      size_t index_count,
-                                      wifi_shield_target_t *targets,
-                                      size_t capacity, size_t *count)
-{
-    (void)context;
-    if (indices == NULL || targets == NULL || count == NULL ||
-        index_count == 0U || index_count > capacity ||
-        g_scan_results_mutex == NULL ||
-        xSemaphoreTake(g_scan_results_mutex, pdMS_TO_TICKS(5000U)) != pdTRUE)
-        return false;
-    bool valid = g_scan_done && !g_scan_in_progress && g_scan_records_valid;
-    for (size_t i = 0U; valid && i < index_count; ++i)
-        valid = indices[i] != 0U && indices[i] <= g_scan_count;
-    if (valid)
-        for (size_t i = 0U; i < index_count; ++i)
-            wifi_shield_copy_target(&targets[i], &g_scan_results[indices[i] - 1U]);
-    xSemaphoreGive(g_scan_results_mutex);
-    *count = valid ? index_count : 0U;
-    return valid;
-}
-
-static bool wifi_shield_trust_snapshot(void *context,
-                                       wifi_trust_profile_t *profiles,
-                                       size_t capacity, size_t *count)
-{
-    (void)context;
-    if (profiles == NULL || count == NULL || capacity == 0U) return false;
-    wifi_trust_store_meta_t meta;
-    return wifi_trust_store_load_readonly(
-        WIFI_TRUST_STORE_PATH, profiles, capacity, count, &meta,
-        &wifi_trust_readonly_storage_ops) == WIFI_TRUST_STORE_OK;
-}
-
-static bool wifi_shield_reserve_scan(void *context)
-{
-    (void)context;
-    return wifi_security_platform_reserve_shield_scan();
-}
-
-static bool wifi_shield_abort_prepare(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_security_platform_abort_shield_scan(timeout_ms);
-}
-
-static bool wifi_shield_profile_reserve_scan(
-    void *context, wifi_security_module_t module)
-{
-    (void)context;
-    return wifi_security_platform_reserve_scan_module(module);
-}
-
-static bool wifi_shield_profile_abort_prepare(
-    void *context, wifi_security_module_t module, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_security_platform_abort_scan_module(module, timeout_ms);
-}
-
-static bool wifi_shield_stage_channel(void *context, uint8_t channel)
-{
-    (void)context;
-    if (channel == 0U) return false;
-    security_platform.shield_staged_channel = channel;
-    return true;
-}
-
-static bool wifi_shield_retune_channel(void *context, uint8_t channel)
-{
-    (void)context;
-    wifi_security_runtime_status_t status;
-    wifi_security_runtime_get_status(security_platform.runtime, &status);
-    return status.module == WIFI_SECURITY_MODULE_SHIELD && status.running &&
-        security_channel_tune(NULL, channel);
-}
-
-static bool wifi_shield_radio_enter(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_shield_radio_mutex != NULL &&
-        xSemaphoreTake(wifi_shield_radio_mutex,
-                       pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
-}
-
-static void wifi_shield_radio_leave(void *context)
-{
-    (void)context;
-    if (wifi_shield_radio_mutex == NULL ||
-        xSemaphoreGive(wifi_shield_radio_mutex) != pdTRUE)
-        abort();
-}
-
-static void wifi_shield_state_enter(void *context)
-{
-    (void)context;
-    if (wifi_shield_state_mutex == NULL ||
-        xSemaphoreTake(wifi_shield_state_mutex,
-                       pdMS_TO_TICKS(WIFI_SHIELD_OUTPUT_TIMEOUT_MS)) != pdTRUE)
-        abort();
-}
-
-static void wifi_shield_state_leave(void *context)
-{
-    (void)context;
-    if (wifi_shield_state_mutex == NULL ||
-        xSemaphoreGive(wifi_shield_state_mutex) != pdTRUE)
-        abort();
-}
-
-static void wifi_shield_runtime_status(
-    void *context, wifi_security_runtime_status_t *status)
-{
-    (void)context;
-    wifi_security_runtime_get_status(security_platform.runtime, status);
-}
-
-static bool wifi_shield_compact_consume(void *context,
-                                        const wifi_shield_compact_event_t *event)
-{
-    return wifi_shield_consume_compact(context, event);
-}
-
-static void wifi_shield_output_publisher(void *context)
-{
-    (void)context;
-    wifi_shield_output_record_t record;
-    for (;;) {
-        if (xQueueReceive(wifi_shield_output_queue, &record,
-                          pdMS_TO_TICKS(10U)) == pdTRUE) {
-            int written = -1;
-            if (record.length != 0U && record.length < sizeof(record.bytes))
-                written = uart_write_bytes(
-                    UART_NUM_0, record.bytes, record.length);
-            (void)wifi_shield_output_platform_published(
-                &wifi_shield_output_platform, record.length, written);
-            memset(&record, 0, sizeof(record));
-        }
-        if (atomic_load_explicit(&wifi_shield_output_stop, memory_order_acquire) &&
-            wifi_shield_output_platform_pending(
-                &wifi_shield_output_platform) == 0U) {
-            xSemaphoreGive(wifi_shield_output_done);
-            for (;;) vTaskSuspend(NULL);
-        }
-    }
-}
-
-static bool wifi_shield_output_start(void)
-{
-    if (wifi_shield_output_queue == NULL || wifi_shield_output_task_stack == NULL ||
-        wifi_shield_output_task_handle != NULL || wifi_shield_output_done == NULL)
-        return false;
-    (void)xSemaphoreTake(wifi_shield_output_done, 0U);
-    wifi_shield_output_platform_open(&wifi_shield_output_platform);
-    atomic_store_explicit(&wifi_shield_output_stop, false, memory_order_release);
-    wifi_shield_output_failed_token = false;
-    wifi_shield_output_task_handle = xTaskCreateStatic(
-        wifi_shield_output_publisher, "wifi_shield_out",
-        WIFI_SHIELD_OUTPUT_TASK_STACK_DEPTH, NULL, 4,
-        wifi_shield_output_task_stack, &wifi_shield_output_task_storage);
-    if (wifi_shield_output_task_handle == NULL) {
-        uint32_t remaining_ms;
-        (void)wifi_shield_output_platform_close(
-            &wifi_shield_output_platform, 5000U, &remaining_ms);
-        atomic_store_explicit(&wifi_shield_output_stop, true,
-                              memory_order_release);
-        return false;
-    }
-    return true;
-}
-
-static wifi_security_session_result_t wifi_shield_start_radio(
-    void *context, const wifi_security_session_config_t *config)
-{
-    (void)context;
-    if (config == NULL || wifi_shield_event_ring == NULL) {
-        return wifi_security_platform_abort_shield_scan(5000U) ?
-            WIFI_SECURITY_SESSION_PREPARE_FAILED :
-            WIFI_SECURITY_SESSION_CLEANUP_FAILED;
-    }
-    if (!wifi_security_runtime_bind_compact(security_platform.runtime,
-            wifi_shield_event_ring, wifi_shield_compact_consume,
-            config->context)) {
-        return wifi_security_platform_abort_shield_scan(5000U) ?
-            WIFI_SECURITY_SESSION_PREPARE_FAILED :
-            WIFI_SECURITY_SESSION_CLEANUP_FAILED;
-    }
-    if (!wifi_shield_output_start()) {
-        bool detached = wifi_security_runtime_detach_compact(
-            security_platform.runtime);
-        bool aborted = wifi_security_platform_abort_shield_scan(5000U);
-        return detached && aborted ? WIFI_SECURITY_SESSION_PREPARE_FAILED :
-                                     WIFI_SECURITY_SESSION_CLEANUP_FAILED;
-    }
-    wifi_security_session_result_t result =
-        wifi_security_runtime_platform_start(config);
-    if (result != WIFI_SECURITY_SESSION_OK &&
-        !security_platform.session.active) {
-        uint32_t remaining_ms;
-        if (!wifi_shield_output_platform_close(
-                &wifi_shield_output_platform, 5000U, &remaining_ms))
-            return WIFI_SECURITY_SESSION_JOIN_TIMEOUT;
-        atomic_store_explicit(&wifi_shield_output_stop, true,
-                              memory_order_release);
-        if (wifi_shield_output_task_handle != NULL) {
-            if (xSemaphoreTake(wifi_shield_output_done,
-                               pdMS_TO_TICKS(remaining_ms)) != pdTRUE)
-                return WIFI_SECURITY_SESSION_JOIN_TIMEOUT;
-            vTaskDelete(wifi_shield_output_task_handle);
-            wifi_shield_output_task_handle = NULL;
-        }
-        if (!wifi_security_runtime_detach_compact(security_platform.runtime))
-            return WIFI_SECURITY_SESSION_JOIN_TIMEOUT;
-    }
-    return result;
-}
-
-static bool wifi_shield_quiesce_radio(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_security_runtime_platform_quiesce(timeout_ms);
-}
-
-static bool wifi_shield_finish_radio_cleanup(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    if (!wifi_security_runtime_platform_finish_cleanup(timeout_ms)) return false;
-    return wifi_security_runtime_detach_compact(security_platform.runtime);
-}
-
-static uint64_t wifi_shield_monotonic_us(void *context)
-{
-    (void)context;
-    return (uint64_t)esp_timer_get_time();
-}
-
-static bool wifi_shield_defence_random(void *context, uint8_t *out,
-                                       size_t length)
-{
-    (void)context;
-    if (out == NULL || length == 0U) return false;
-    esp_fill_random(out, length);
-    return true;
-}
-
-static int wifi_shield_defence_tx(void *context, const uint8_t *frame,
-                                  size_t length, bool en_sys_seq)
-{
-    (void)context;
-    if (frame == NULL || length == 0U || length > INT_MAX) return -1;
-    return esp_wifi_80211_tx(WIFI_IF_STA, frame, (int)length, en_sys_seq) ==
-        ESP_OK ? 0 : -1;
-}
-
-static wifi_security_session_result_t wifi_shield_profile_start_radio(
-    void *context, const wifi_security_session_config_t *config)
-{
-    (void)context;
-    return wifi_security_runtime_platform_start(config);
-}
-
-static bool wifi_shield_profile_stop_radio(void *context,
-                                           uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_security_runtime_stop(timeout_ms);
-}
-
-static bool wifi_shield_profile_retune(void *context,
-                                       wifi_security_module_t module,
-                                       uint32_t generation, uint8_t channel)
-{
-    (void)context;
-    wifi_security_runtime_status_t status = {0};
-    wifi_security_runtime_get_status(security_platform.runtime, &status);
-    return channel != 0U && status.running && !status.stopping &&
-        status.module == module && status.generation == generation &&
-        security_channel_tune(NULL, channel);
-}
-
-static bool wifi_shield_profile_gate_enter(void *context,
-                                           uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_shield_profile_mutex != NULL &&
-        xSemaphoreTake(wifi_shield_profile_mutex,
-                       pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
-}
-
-static void wifi_shield_profile_gate_leave(void *context)
-{
-    (void)context;
-    if (wifi_shield_profile_mutex == NULL ||
-        xSemaphoreGive(wifi_shield_profile_mutex) != pdTRUE)
-        abort();
-}
-
-static bool wifi_shield_output_enter(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_shield_output_mutex != NULL &&
-        xSemaphoreTake(wifi_shield_output_mutex,
-                       pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
-}
-
-static void wifi_shield_output_leave(void *context)
-{
-    (void)context;
-    if (wifi_shield_output_mutex == NULL ||
-        xSemaphoreGive(wifi_shield_output_mutex) != pdTRUE) abort();
-}
-
-static bool wifi_shield_output_write(void *context, const char *line,
-                                     size_t length)
-{
-    (void)context;
-    if (line == NULL || length == 0U || length >= WIFI_SHIELD_LINE_MAX)
-        return false;
-    bool queue_ready = wifi_shield_output_queue != NULL;
-    bool admitted = wifi_shield_output_platform_admitted(
-        &wifi_shield_output_platform);
-    if (wifi_shield_output_platform_should_sync_status(
-            line, length, queue_ready, admitted)) {
-        int written = uart_write_bytes(UART_NUM_0, line, length);
-        return written >= 0 && (size_t)written == length;
-    }
-    if (!queue_ready || !admitted) return false;
-    wifi_shield_output_record_t record = {.length = (uint16_t)length};
-    memcpy(record.bytes, line, length);
-    wifi_shield_output_platform_accepted(&wifi_shield_output_platform);
-    bool queued = xQueueSend(wifi_shield_output_queue, &record,
-        pdMS_TO_TICKS(WIFI_SHIELD_OUTPUT_TIMEOUT_MS)) == pdTRUE;
-    if (!queued) {
-        (void)wifi_shield_output_platform_rejected(
-            &wifi_shield_output_platform);
-        wifi_shield_output_failed_token = true;
-    }
-    return queued;
-}
-
-static bool wifi_shield_output_write_terminal(
-    void *context, const wifi_shield_status_t *status, const char *outcome)
-{
-    (void)context;
-    char line[WIFI_SHIELD_LINE_MAX];
-    int length = wifi_shield_format_terminal(
-        line, sizeof(line), status, outcome);
-    if (length <= 0) return false;
-    int written = uart_write_bytes(UART_NUM_0, line, (size_t)length);
-    return written >= 0 && (size_t)written == (size_t)length;
-}
-
-static void wifi_shield_output_complete(void *context, bool accepted)
-{
-    (void)context;
-    if (accepted) {
-        if (wifi_shield_output_failed_token) abort();
-        return;
-    }
-    if (wifi_shield_output_failed_token) {
-        wifi_shield_output_failed_token = false;
-    }
-}
-
-static bool wifi_shield_output_idle(void *context)
-{
-    (void)context;
-    return wifi_shield_output_platform_pending(
-        &wifi_shield_output_platform) == 0U;
-}
-
-static bool wifi_shield_output_drain(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    uint32_t remaining_ms;
-    if (!wifi_shield_output_platform_close(
-            &wifi_shield_output_platform, timeout_ms, &remaining_ms))
-        return false;
-    if (wifi_shield_output_task_handle == NULL)
-        return wifi_shield_output_idle(NULL);
-    atomic_store_explicit(&wifi_shield_output_stop, true, memory_order_release);
-    if (xSemaphoreTake(wifi_shield_output_done,
-                       pdMS_TO_TICKS(remaining_ms)) != pdTRUE) return false;
-    vTaskDelete(wifi_shield_output_task_handle);
-    wifi_shield_output_task_handle = NULL;
-    return true;
-}
-
-static uint32_t wifi_shield_output_take_failures(void *context)
-{
-    (void)context;
-    return wifi_shield_output_platform_take_failures(
-        &wifi_shield_output_platform);
-}
-
-static const wifi_shield_runtime_hooks_t wifi_shield_runtime_hooks = {
-    .storage_acquire = wifi_shield_storage_acquire,
-    .storage_release = wifi_shield_storage_release,
-    .scan_all = wifi_shield_scan_all,
-    .scan_snapshot = wifi_shield_scan_snapshot,
-    .trust_snapshot = wifi_shield_trust_snapshot,
-    .reserve_scan = wifi_shield_reserve_scan,
-    .abort_prepare = wifi_shield_abort_prepare,
-    .start_radio = wifi_shield_start_radio,
-    .tune = wifi_shield_stage_channel,
-    .retune = wifi_shield_retune_channel,
-    .radio_enter = wifi_shield_radio_enter,
-    .radio_leave = wifi_shield_radio_leave,
-    .state_enter = wifi_shield_state_enter,
-    .state_leave = wifi_shield_state_leave,
-    .runtime_status = wifi_shield_runtime_status,
-    .quiesce_radio = wifi_shield_quiesce_radio,
-    .finish_radio_cleanup = wifi_shield_finish_radio_cleanup,
-    .monotonic_us = wifi_shield_monotonic_us,
-    .defence_random = wifi_shield_defence_random,
-    .defence_tx = wifi_shield_defence_tx,
-    .profile_start_radio = wifi_shield_profile_start_radio,
-    .profile_stop_radio = wifi_shield_profile_stop_radio,
-    .profile_retune = wifi_shield_profile_retune,
-    .profile_gate_enter = wifi_shield_profile_gate_enter,
-    .profile_gate_leave = wifi_shield_profile_gate_leave,
-    .profile_reserve_scan = wifi_shield_profile_reserve_scan,
-    .profile_abort_prepare = wifi_shield_profile_abort_prepare,
-    .journal_boot_id = wifi_shield_journal_boot_id,
-    .journal_start = wifi_shield_journal_start_adapter,
-    .journal_submit = wifi_shield_journal_submit_adapter,
-    .journal_status = wifi_shield_journal_status_adapter,
-    .journal_acknowledge_degraded = wifi_shield_journal_ack_adapter,
-    .journal_drain = wifi_shield_journal_drain_adapter,
-    .journal_finish = wifi_shield_journal_finish_adapter,
-};
-
-static const wifi_shield_output_hooks_t wifi_shield_output_hooks = {
-    .enter = wifi_shield_output_enter,
-    .leave = wifi_shield_output_leave,
-    .write = wifi_shield_output_write,
-    .write_terminal = wifi_shield_output_write_terminal,
-    .complete = wifi_shield_output_complete,
-    .idle = wifi_shield_output_idle,
-    .drain = wifi_shield_output_drain,
-    .take_failures = wifi_shield_output_take_failures,
-};
 
 static volatile bool g_scan_teardown_in_progress = false; // set when cancelling a scan to switch radio mode (suppresses misleading failure log)
 /* Unlike g_scan_in_progress this counter is not cleared by timeout/stop paths.
@@ -5024,230 +3574,6 @@ static router_audit_hooks_t router_audit_hooks = {
     .write = router_audit_platform_write,
 };
 
-static portMUX_TYPE wps_guard_state_lock = portMUX_INITIALIZER_UNLOCKED;
-static StaticSemaphore_t wps_guard_output_mutex_storage;
-static SemaphoreHandle_t wps_guard_output_mutex = NULL;
-#define WPS_GUARD_OUTPUT_QUEUE_DEPTH 8U
-#define WPS_GUARD_OUTPUT_TASK_STACK_DEPTH (4096U / sizeof(StackType_t))
-typedef struct {
-    bool terminal;
-    uint16_t length;
-    char bytes[WPS_GUARD_LINE_MAX];
-    wps_guard_status_t status;
-    char outcome[16];
-} wps_guard_output_record_t;
-static StaticQueue_t wps_guard_output_queue_storage;
-static uint8_t *wps_guard_output_queue_buffer;
-static QueueHandle_t wps_guard_output_queue;
-static StaticTask_t wps_guard_output_task_storage;
-static StackType_t *wps_guard_output_task_stack;
-static TaskHandle_t wps_guard_output_task_handle;
-static atomic_uint wps_guard_output_pending = ATOMIC_VAR_INIT(0U);
-/* Protected by wps_guard_output_mutex. A failed queue admission retains its
- * pending token until the feature has synchronously recorded output failure. */
-static bool wps_guard_output_failed_admission_token;
-
-static void wps_guard_hook_enter(void *context)
-{
-    (void)context;
-    portENTER_CRITICAL(&wps_guard_state_lock);
-}
-
-static void wps_guard_hook_leave(void *context)
-{
-    (void)context;
-    portEXIT_CRITICAL(&wps_guard_state_lock);
-}
-
-static bool wps_guard_scan_snapshot(void *context,
-                                    wifi_shield_target_t (**targets),
-                                    size_t *count)
-{
-    (void)context;
-    if (targets == NULL || count == NULL || g_scan_results_mutex == NULL ||
-        xSemaphoreTake(g_scan_results_mutex,
-                       pdMS_TO_TICKS(WPS_GUARD_SCAN_TIMEOUT_MS)) != pdTRUE)
-        return false;
-    bool valid = g_scan_done && g_scan_records_valid && g_scan_count != 0U &&
-                 g_scan_count <= MAX_AP_CNT;
-    wifi_shield_target_t *snapshot = NULL;
-    size_t snapshot_count = valid ? g_scan_count : 0U;
-    if (valid) {
-        snapshot = heap_caps_calloc(
-            snapshot_count, sizeof(*snapshot),
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (snapshot != NULL) {
-            for (size_t i = 0; i < snapshot_count; ++i)
-                wifi_shield_copy_target(&snapshot[i], &g_scan_results[i]);
-        }
-    }
-    xSemaphoreGive(g_scan_results_mutex);
-    if (snapshot == NULL) return false;
-    *targets = snapshot;
-    *count = snapshot_count;
-    return true;
-}
-
-static void wps_guard_scan_release(void *context,
-                                   wifi_shield_target_t *targets,
-                                   size_t count)
-{
-    (void)context;
-    volatile uint8_t *bytes = (volatile uint8_t *)targets;
-    for (size_t i = 0; bytes != NULL && i < count * sizeof(*targets); ++i)
-        bytes[i] = 0U;
-    heap_caps_free(targets);
-}
-
-static uint64_t wps_guard_monotonic_us(void *context)
-{
-    (void)context;
-    return (uint64_t)esp_timer_get_time();
-}
-
-static void wps_guard_runtime_status_snapshot(
-    void *context, wifi_security_runtime_status_t *status)
-{
-    (void)context;
-    wifi_security_runtime_get_status(security_platform.runtime, status);
-}
-
-static wifi_security_session_result_t wps_guard_runtime_start(
-    void *context, const wifi_shield_target_t *targets, size_t target_count,
-    const wifi_security_session_config_t *config)
-{
-    (void)context;
-    return wifi_shield_start_wps_profile(targets, target_count, config);
-}
-
-static bool wps_guard_runtime_stop(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_shield_stop_wps_profile(timeout_ms);
-}
-
-static bool wps_guard_output_write(void *context, const char *line, size_t length)
-{
-    (void)context;
-    if (line == NULL || length == 0U || length >= WPS_GUARD_LINE_MAX ||
-        wps_guard_output_queue == NULL) return false;
-    wps_guard_output_record_t record = {.length = (uint16_t)length};
-    memcpy(record.bytes, line, length);
-    atomic_fetch_add_explicit(&wps_guard_output_pending, 1U,
-                              memory_order_acq_rel);
-    bool queued = xQueueSend(wps_guard_output_queue, &record,
-        pdMS_TO_TICKS(WPS_GUARD_OUTPUT_TIMEOUT_MS)) == pdTRUE;
-    if (!queued) wps_guard_output_failed_admission_token = true;
-    return queued;
-}
-
-static bool wps_guard_output_write_terminal(
-    void *context, const wps_guard_status_t *status, const char *outcome)
-{
-    (void)context;
-    if (status == NULL || outcome == NULL || wps_guard_output_queue == NULL)
-        return false;
-    size_t outcome_length = strlen(outcome);
-    if (outcome_length == 0U || outcome_length >= 16U) return false;
-    wps_guard_output_record_t record = {.terminal = true, .status = *status};
-    memcpy(record.outcome, outcome, outcome_length + 1U);
-    atomic_fetch_add_explicit(&wps_guard_output_pending, 1U,
-                              memory_order_acq_rel);
-    bool queued = xQueueSend(wps_guard_output_queue, &record,
-        pdMS_TO_TICKS(WPS_GUARD_OUTPUT_TIMEOUT_MS)) == pdTRUE;
-    if (!queued) wps_guard_output_failed_admission_token = true;
-    return queued;
-}
-
-static void wps_guard_output_complete(void *context, bool accepted)
-{
-    (void)context;
-    if (accepted) {
-        if (wps_guard_output_failed_admission_token) abort();
-        return;
-    }
-    if (wps_guard_output_failed_admission_token) {
-        wps_guard_output_failed_admission_token = false;
-        atomic_fetch_sub_explicit(&wps_guard_output_pending, 1U,
-                                  memory_order_acq_rel);
-    }
-}
-
-static bool wps_guard_output_idle(void *context)
-{
-    (void)context;
-    return atomic_load_explicit(&wps_guard_output_pending,
-                                memory_order_acquire) == 0U;
-}
-
-static bool wps_guard_output_publish_record(
-    const wps_guard_output_record_t *record)
-{
-    if (record == NULL || record->length == 0U ||
-        record->length >= WPS_GUARD_LINE_MAX) return false;
-    int written = uart_write_bytes(UART_NUM_0, record->bytes, record->length);
-    return written == (int)record->length;
-}
-
-static void wps_guard_output_publisher(void *context)
-{
-    (void)context;
-    wps_guard_output_record_t record;
-    for (;;) {
-        if (xQueueReceive(wps_guard_output_queue, &record,
-                          pdMS_TO_TICKS(1000U)) != pdTRUE)
-            continue;
-        if (record.terminal) {
-            int length = wps_guard_format_terminal_for_output(
-                record.bytes, sizeof(record.bytes), &record.status,
-                record.outcome);
-            record.length = length > 0 ? (uint16_t)length : 0U;
-        }
-        bool published = wps_guard_output_publish_record(&record);
-        memset(&record, 0, sizeof(record));
-        if (!published) wps_guard_report_output_failure();
-        atomic_fetch_sub_explicit(&wps_guard_output_pending, 1U,
-                                  memory_order_acq_rel);
-    }
-}
-
-static bool wps_guard_output_enter(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    if (wps_guard_output_mutex == NULL) return false;
-    BaseType_t result = xSemaphoreTake(wps_guard_output_mutex,
-                                       pdMS_TO_TICKS(timeout_ms));
-    return result == pdTRUE;
-}
-
-static void wps_guard_output_leave(void *context)
-{
-    (void)context;
-    if (wps_guard_output_mutex == NULL) abort();
-    BaseType_t result = xSemaphoreGive(wps_guard_output_mutex);
-    if (result != pdTRUE) abort();
-}
-
-static const wps_guard_runtime_hooks_t wps_guard_runtime_hooks = {
-    .enter = wps_guard_hook_enter,
-    .leave = wps_guard_hook_leave,
-    .scan_snapshot = wps_guard_scan_snapshot,
-    .scan_release = wps_guard_scan_release,
-    .monotonic_us = wps_guard_monotonic_us,
-    .status_snapshot = wps_guard_runtime_status_snapshot,
-    .start = wps_guard_runtime_start,
-    .stop = wps_guard_runtime_stop,
-};
-
-static const wps_guard_output_hooks_t wps_guard_output_hooks = {
-    .enter = wps_guard_output_enter,
-    .leave = wps_guard_output_leave,
-    .write = wps_guard_output_write,
-    .write_terminal = wps_guard_output_write_terminal,
-    .complete = wps_guard_output_complete,
-    .idle = wps_guard_output_idle,
-};
-
 /* ===== defense (unified passive monitor) platform glue =====
  * Reuses the shared security_platform foundation: one lease, one worker, one
  * promiscuous callback. The output path mirrors wps_guard: a dedicated PSRAM
@@ -5284,25 +3610,67 @@ static void defense_hook_leave(void *context)
     portEXIT_CRITICAL(&defense_state_lock);
 }
 
-static bool defense_scan_snapshot(void *context,
-                                  wifi_shield_target_t (**targets),
+static bool ensure_wifi_mode(void);
+
+static void defense_copy_target(defense_target_t *target,
+                                const wifi_ap_record_t *record)
+{
+    memset(target, 0, sizeof(*target));
+    memcpy(target->bssid, record->bssid, sizeof(target->bssid));
+    target->channel = record->primary;
+    target->wpa2_psk_ccmp = record->authmode == WIFI_AUTH_WPA2_PSK &&
+                             record->pairwise_cipher == WIFI_CIPHER_TYPE_CCMP;
+    while (target->ssid_len < sizeof(target->ssid) &&
+           record->ssid[target->ssid_len] != 0U) {
+        target->ssid[target->ssid_len] = record->ssid[target->ssid_len];
+        ++target->ssid_len;
+    }
+}
+
+static bool defense_scan_snapshot(void *context, bool only,
+                                  defense_target_t (**targets),
                                   size_t *count)
 {
     (void)context;
-    if (targets == NULL || count == NULL || g_scan_results_mutex == NULL ||
+    if (targets == NULL || count == NULL) return false;
+    if (!only) {
+        /* Enumerate the driver's active country and band policy. A scan is
+         * neither needed nor a complete channel inventory. */
+        if (!ensure_wifi_mode()) return false;
+        wifi_country_t country = {0};
+        wifi_band_mode_t band_mode = WIFI_BAND_MODE_AUTO;
+        if (esp_wifi_get_country(&country) != ESP_OK ||
+            esp_wifi_get_band_mode(&band_mode) != ESP_OK) return false;
+        defense_target_t *plan = heap_caps_calloc(
+            64U, sizeof(*plan), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (plan == NULL) return false;
+        size_t used = 0U;
+        for (unsigned channel = 1U; channel <= 196U && used < 64U; ++channel) {
+            if (band_mode == WIFI_BAND_MODE_2G_ONLY && channel > 14U) break;
+            if (band_mode == WIFI_BAND_MODE_5G_ONLY && channel <= 14U) continue;
+            if (wifi_channel_policy_classify(&country, (uint8_t)channel) !=
+                WIFI_CHANNEL_POLICY_NON_DFS) continue;
+            plan[used++].channel = (uint8_t)channel;
+        }
+        if (used == 0U) { heap_caps_free(plan); return false; }
+        *targets = plan;
+        *count = used;
+        return true;
+    }
+    if (g_scan_results_mutex == NULL ||
         xSemaphoreTake(g_scan_results_mutex,
                        pdMS_TO_TICKS(DEFENSE_SCAN_TIMEOUT_MS)) != pdTRUE)
         return false;
     bool valid = g_scan_done && g_scan_records_valid && g_scan_count != 0U &&
                  g_scan_count <= MAX_AP_CNT;
-    wifi_shield_target_t *snapshot = NULL;
+    defense_target_t *snapshot = NULL;
     size_t snapshot_count = valid ? g_scan_count : 0U;
     if (valid) {
         snapshot = heap_caps_calloc(snapshot_count, sizeof(*snapshot),
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (snapshot != NULL) {
             for (size_t i = 0; i < snapshot_count; ++i)
-                wifi_shield_copy_target(&snapshot[i], &g_scan_results[i]);
+                defense_copy_target(&snapshot[i], &g_scan_results[i]);
         }
     }
     xSemaphoreGive(g_scan_results_mutex);
@@ -5312,7 +3680,7 @@ static bool defense_scan_snapshot(void *context,
     return true;
 }
 
-static void defense_scan_release(void *context, wifi_shield_target_t *targets,
+static void defense_scan_release(void *context, defense_target_t *targets,
                                  size_t count)
 {
     (void)context;
@@ -5342,8 +3710,36 @@ static bool defense_hop_channel(void *context, uint8_t channel)
         esp_wifi_set_channel(channel, (wifi_second_chan_t)0) == ESP_OK;
 }
 
+static bool defense_transmit_decoy(void *context, const uint8_t bssid[6],
+                                  const uint8_t station[6], uint8_t channel)
+{
+    (void)context;
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    uint8_t current = 0U;
+    wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+    if (channel == 0U || esp_wifi_get_mode(&mode) != ESP_OK ||
+        (mode != WIFI_MODE_STA && mode != WIFI_MODE_APSTA) ||
+        esp_wifi_get_channel(&current, &second) != ESP_OK ||
+        current != channel) return false;
+    wpa_decoy_material_t material = {0};
+    memcpy(material.bssid, bssid, 6U);
+    memcpy(material.sta, station, 6U);
+    esp_fill_random(material.pmk, sizeof(material.pmk));
+    esp_fill_random(material.anonce, sizeof(material.anonce));
+    esp_fill_random(material.snonce, sizeof(material.snonce));
+    esp_fill_random(&material.replay_counter, sizeof(material.replay_counter));
+    uint8_t frame[WPA_DECOY_FRAME_MAX] = {0};
+    size_t length = 0U;
+    bool built = wpa_decoy_build_pmkid_m1(&material, frame, &length);
+    bool accepted = built && length <= INT_MAX &&
+        esp_wifi_80211_tx(WIFI_IF_STA, frame, (int)length, true) == ESP_OK;
+    janos_wpa_zeroize(frame, sizeof(frame));
+    janos_wpa_zeroize(&material, sizeof(material));
+    return accepted;
+}
+
 static wifi_security_session_result_t defense_runtime_start(
-    void *context, const wifi_shield_target_t *targets, size_t target_count,
+    void *context, const defense_target_t *targets, size_t target_count,
     const wifi_security_session_config_t *config)
 {
     (void)context;
@@ -5437,6 +3833,7 @@ static const defense_runtime_hooks_t defense_runtime_hooks = {
     .monotonic_us = defense_monotonic_us,
     .status_snapshot = defense_runtime_status_snapshot,
     .hop_channel = defense_hop_channel,
+    .transmit_decoy = defense_transmit_decoy,
     .start = defense_runtime_start,
     .stop = defense_runtime_stop,
 };
@@ -5450,768 +3847,9 @@ static const defense_output_hooks_t defense_output_hooks = {
     .idle = defense_output_idle,
 };
 
-static portMUX_TYPE sae_guard_state_lock = portMUX_INITIALIZER_UNLOCKED;
-static StaticSemaphore_t sae_guard_output_mutex_storage;
-static SemaphoreHandle_t sae_guard_output_mutex = NULL;
-#define SAE_GUARD_OUTPUT_QUEUE_DEPTH 8U
-#define SAE_GUARD_OUTPUT_TASK_STACK_DEPTH (4096U / sizeof(StackType_t))
-typedef struct {
-    bool terminal;
-    uint16_t length;
-    char bytes[SAE_GUARD_LINE_MAX];
-    sae_guard_status_t status;
-    char outcome[16];
-} sae_guard_output_record_t;
-static StaticQueue_t sae_guard_output_queue_storage;
-static uint8_t *sae_guard_output_queue_buffer;
-static QueueHandle_t sae_guard_output_queue;
-static StaticTask_t sae_guard_output_task_storage;
-static StackType_t *sae_guard_output_task_stack;
-static TaskHandle_t sae_guard_output_task_handle;
-static atomic_uint sae_guard_output_pending = ATOMIC_VAR_INIT(0U);
-/* Protected by sae_guard_output_mutex. Failed admission keeps its pending
- * token until SAE Guard has synchronously recorded the output failure. */
-static bool sae_guard_output_failed_admission_token;
-
-static void sae_guard_hook_enter(void *context)
-{
-    (void)context;
-    portENTER_CRITICAL(&sae_guard_state_lock);
-}
-
-static void sae_guard_hook_leave(void *context)
-{
-    (void)context;
-    portEXIT_CRITICAL(&sae_guard_state_lock);
-}
-
-static bool sae_guard_scan_snapshot(void *context,
-                                    wifi_shield_target_t (**targets),
-                                    size_t *count)
-{
-    (void)context;
-    if (targets == NULL || count == NULL || g_scan_results_mutex == NULL ||
-        xSemaphoreTake(g_scan_results_mutex,
-                       pdMS_TO_TICKS(SAE_GUARD_SCAN_TIMEOUT_MS)) != pdTRUE)
-        return false;
-    bool valid = g_scan_done && g_scan_records_valid && g_scan_count != 0U &&
-                 g_scan_count <= MAX_AP_CNT;
-    wifi_shield_target_t *snapshot = NULL;
-    size_t snapshot_count = valid ? g_scan_count : 0U;
-    if (valid) {
-        snapshot = heap_caps_calloc(
-            snapshot_count, sizeof(*snapshot),
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (snapshot != NULL) {
-            for (size_t i = 0; i < snapshot_count; ++i)
-                wifi_shield_copy_target(&snapshot[i], &g_scan_results[i]);
-        }
-    }
-    xSemaphoreGive(g_scan_results_mutex);
-    if (snapshot == NULL) return false;
-    *targets = snapshot;
-    *count = snapshot_count;
-    return true;
-}
-
-static void sae_guard_scan_release(void *context,
-                                   wifi_shield_target_t *targets,
-                                   size_t count)
-{
-    (void)context;
-    volatile uint8_t *bytes = (volatile uint8_t *)targets;
-    for (size_t i = 0; bytes != NULL && i < count * sizeof(*targets); ++i)
-        bytes[i] = 0U;
-    heap_caps_free(targets);
-}
-
-static uint64_t sae_guard_monotonic_us(void *context)
-{
-    (void)context;
-    return (uint64_t)esp_timer_get_time();
-}
-
-static void sae_guard_runtime_status_snapshot(
-    void *context, wifi_security_runtime_status_t *status)
-{
-    (void)context;
-    wifi_security_runtime_get_status(security_platform.runtime, status);
-}
-
-static wifi_security_session_result_t sae_guard_runtime_start(
-    void *context, const wifi_shield_target_t *targets, size_t target_count,
-    const wifi_security_session_config_t *config)
-{
-    (void)context;
-    return wifi_shield_start_sae_profile(targets, target_count, config);
-}
-
-static bool sae_guard_runtime_stop(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_shield_stop_sae_profile(timeout_ms);
-}
-
-static bool sae_guard_output_write(void *context, const char *line,
-                                   size_t length)
-{
-    (void)context;
-    if (line == NULL || length == 0U || length >= SAE_GUARD_LINE_MAX ||
-        sae_guard_output_queue == NULL) return false;
-    sae_guard_output_record_t record = {.length = (uint16_t)length};
-    memcpy(record.bytes, line, length);
-    atomic_fetch_add_explicit(&sae_guard_output_pending, 1U,
-                              memory_order_acq_rel);
-    bool queued = xQueueSend(sae_guard_output_queue, &record,
-        pdMS_TO_TICKS(SAE_GUARD_OUTPUT_TIMEOUT_MS)) == pdTRUE;
-    if (!queued) sae_guard_output_failed_admission_token = true;
-    return queued;
-}
-
-static bool sae_guard_output_write_terminal(
-    void *context, const sae_guard_status_t *status, const char *outcome)
-{
-    (void)context;
-    if (status == NULL || outcome == NULL || sae_guard_output_queue == NULL)
-        return false;
-    size_t outcome_length = strlen(outcome);
-    if (outcome_length == 0U || outcome_length >= 16U) return false;
-    sae_guard_output_record_t record = {.terminal = true, .status = *status};
-    memcpy(record.outcome, outcome, outcome_length + 1U);
-    atomic_fetch_add_explicit(&sae_guard_output_pending, 1U,
-                              memory_order_acq_rel);
-    bool queued = xQueueSend(sae_guard_output_queue, &record,
-        pdMS_TO_TICKS(SAE_GUARD_OUTPUT_TIMEOUT_MS)) == pdTRUE;
-    if (!queued) sae_guard_output_failed_admission_token = true;
-    return queued;
-}
-
-static void sae_guard_output_complete(void *context, bool accepted)
-{
-    (void)context;
-    if (accepted) {
-        if (sae_guard_output_failed_admission_token) abort();
-        return;
-    }
-    if (sae_guard_output_failed_admission_token) {
-        sae_guard_output_failed_admission_token = false;
-        atomic_fetch_sub_explicit(&sae_guard_output_pending, 1U,
-                                  memory_order_acq_rel);
-    }
-}
-
-static bool sae_guard_output_idle(void *context)
-{
-    (void)context;
-    return atomic_load_explicit(&sae_guard_output_pending,
-                                memory_order_acquire) == 0U;
-}
-
-static bool sae_guard_output_publish_record(
-    const sae_guard_output_record_t *record)
-{
-    if (record == NULL || record->length == 0U ||
-        record->length >= SAE_GUARD_LINE_MAX) return false;
-    int written = uart_write_bytes(UART_NUM_0, record->bytes, record->length);
-    return written == (int)record->length;
-}
-
-static void sae_guard_output_publisher(void *context)
-{
-    (void)context;
-    sae_guard_output_record_t record;
-    for (;;) {
-        if (xQueueReceive(sae_guard_output_queue, &record,
-                          pdMS_TO_TICKS(1000U)) != pdTRUE)
-            continue;
-        if (record.terminal) {
-            int length = sae_guard_format_terminal_for_output(
-                record.bytes, sizeof(record.bytes), &record.status,
-                record.outcome);
-            record.length = length > 0 ? (uint16_t)length : 0U;
-        }
-        bool published = sae_guard_output_publish_record(&record);
-        memset(&record, 0, sizeof(record));
-        if (!published) sae_guard_report_output_failure();
-        atomic_fetch_sub_explicit(&sae_guard_output_pending, 1U,
-                                  memory_order_acq_rel);
-    }
-}
-
-static bool sae_guard_output_enter(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    if (sae_guard_output_mutex == NULL) return false;
-    BaseType_t result = xSemaphoreTake(sae_guard_output_mutex,
-                                       pdMS_TO_TICKS(timeout_ms));
-    return result == pdTRUE;
-}
-
-static void sae_guard_output_leave(void *context)
-{
-    (void)context;
-    if (sae_guard_output_mutex == NULL) abort();
-    BaseType_t result = xSemaphoreGive(sae_guard_output_mutex);
-    if (result != pdTRUE) abort();
-}
-
-static const sae_guard_runtime_hooks_t sae_guard_runtime_hooks = {
-    .enter = sae_guard_hook_enter,
-    .leave = sae_guard_hook_leave,
-    .scan_snapshot = sae_guard_scan_snapshot,
-    .scan_release = sae_guard_scan_release,
-    .monotonic_us = sae_guard_monotonic_us,
-    .status_snapshot = sae_guard_runtime_status_snapshot,
-    .start = sae_guard_runtime_start,
-    .stop = sae_guard_runtime_stop,
-};
-
-static const sae_guard_output_hooks_t sae_guard_output_hooks = {
-    .enter = sae_guard_output_enter,
-    .leave = sae_guard_output_leave,
-    .write = sae_guard_output_write,
-    .write_terminal = sae_guard_output_write_terminal,
-    .complete = sae_guard_output_complete,
-    .idle = sae_guard_output_idle,
-};
-
 static esp_err_t init_sd_card(void);
 static bool sd_mkdir_recursive(const char *path);
 static bool sd_sync_checked(void);
-
-static portMUX_TYPE wifi_trust_state_lock = portMUX_INITIALIZER_UNLOCKED;
-static StaticSemaphore_t wifi_trust_output_mutex_storage;
-static SemaphoreHandle_t wifi_trust_output_mutex;
-static StaticSemaphore_t wifi_trust_storage_mutex_storage;
-static SemaphoreHandle_t wifi_trust_storage_mutex;
-static StaticSemaphore_t wifi_trust_deadline_operation_mutex_storage;
-static SemaphoreHandle_t wifi_trust_deadline_operation_mutex;
-
-#define WIFI_TRUST_OUTPUT_QUEUE_DEPTH 8U
-#define WIFI_TRUST_OUTPUT_TASK_STACK_DEPTH (4096U / sizeof(StackType_t))
-typedef struct {
-    bool terminal;
-    uint16_t length;
-    char bytes[WIFI_TRUST_LINE_MAX];
-    wifi_trust_status_t status;
-    char outcome[20];
-} wifi_trust_output_record_t;
-static StaticQueue_t wifi_trust_output_queue_storage;
-static uint8_t *wifi_trust_output_queue_buffer;
-static QueueHandle_t wifi_trust_output_queue;
-static StaticTask_t wifi_trust_output_task_storage;
-static StackType_t *wifi_trust_output_task_stack;
-static TaskHandle_t wifi_trust_output_task_handle;
-static atomic_uint wifi_trust_output_pending = ATOMIC_VAR_INIT(0U);
-static bool wifi_trust_output_failed_admission_token;
-
-typedef struct {
-    uint64_t epoch;
-} wifi_trust_control_message_t;
-#define WIFI_TRUST_CONTROL_QUEUE_DEPTH 4U
-#define WIFI_TRUST_CONTROL_TASK_STACK_DEPTH (3072U / sizeof(StackType_t))
-static StaticQueue_t wifi_trust_control_queue_storage;
-static uint8_t *wifi_trust_control_queue_buffer;
-static QueueHandle_t wifi_trust_control_queue;
-static StaticTask_t wifi_trust_control_task_storage;
-static StackType_t *wifi_trust_control_task_stack;
-static TaskHandle_t wifi_trust_control_task_handle;
-static esp_timer_handle_t wifi_trust_deadline_timer;
-static wifi_trust_deadline_state_t wifi_trust_deadline_state;
-static wifi_trust_deadline_fn wifi_trust_deadline_callback;
-static void *wifi_trust_deadline_callback_context;
-static uint8_t wifi_trust_boot_id[8];
-
-static void wifi_trust_hook_enter(void *context)
-{
-    (void)context;
-    portENTER_CRITICAL(&wifi_trust_state_lock);
-}
-
-static void wifi_trust_hook_leave(void *context)
-{
-    (void)context;
-    portEXIT_CRITICAL(&wifi_trust_state_lock);
-}
-
-static bool wifi_trust_current_channel(void *context, uint8_t *channel)
-{
-    (void)context;
-    wifi_second_chan_t secondary;
-    return channel != NULL &&
-           esp_wifi_get_channel(channel, &secondary) == ESP_OK;
-}
-
-static bool wifi_trust_scan_snapshot(void *context,
-                                     wifi_shield_target_t *entries,
-                                     size_t capacity, size_t *count)
-{
-    (void)context;
-    if (entries == NULL || count == NULL || g_scan_results_mutex == NULL ||
-        xSemaphoreTake(g_scan_results_mutex,
-                       pdMS_TO_TICKS(WIFI_TRUST_SCAN_TIMEOUT_MS)) != pdTRUE)
-        return false;
-    bool valid = g_scan_done && g_scan_records_valid && g_scan_count != 0U &&
-                 g_scan_count <= MAX_AP_CNT && g_scan_count <= capacity;
-    size_t snapshot_count = valid ? g_scan_count : 0U;
-    if (valid) {
-        for (size_t i = 0; i < snapshot_count; ++i)
-            wifi_shield_copy_target(&entries[i], &g_scan_results[i]);
-    }
-    xSemaphoreGive(g_scan_results_mutex);
-    if (!valid) return false;
-    *count = snapshot_count;
-    return true;
-}
-
-static uint64_t wifi_trust_monotonic_us(void *context)
-{
-    (void)context;
-    return (uint64_t)esp_timer_get_time();
-}
-
-static void wifi_trust_runtime_status_snapshot(
-    void *context, wifi_security_runtime_status_t *status)
-{
-    (void)context;
-    wifi_security_runtime_get_status(security_platform.runtime, status);
-}
-
-static wifi_security_session_result_t wifi_trust_runtime_start(
-    void *context, const wifi_shield_target_t *targets, size_t target_count,
-    const wifi_security_session_config_t *config)
-{
-    (void)context;
-    return wifi_shield_start_trust_profile(targets, target_count, config);
-}
-
-static bool wifi_trust_runtime_stop(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_shield_stop_trust_profile(timeout_ms);
-}
-
-static void wifi_trust_deadline_timer_callback(void *context)
-{
-    (void)context;
-    wifi_trust_control_message_t message = {0};
-    uint64_t now_us = (uint64_t)esp_timer_get_time();
-    portENTER_CRITICAL(&wifi_trust_state_lock);
-    bool due = wifi_trust_deadline_state_timer_fired(
-        &wifi_trust_deadline_state, now_us, &message.epoch);
-    portEXIT_CRITICAL(&wifi_trust_state_lock);
-    if (due && wifi_trust_control_queue != NULL)
-        (void)xQueueSend(wifi_trust_control_queue, &message, 0);
-}
-
-static void wifi_trust_control_task(void *context)
-{
-    (void)context;
-    wifi_trust_control_message_t message;
-    for (;;) {
-        (void)xQueueReceive(wifi_trust_control_queue, &message,
-                            pdMS_TO_TICKS(1000U));
-        wifi_trust_deadline_fn callback = NULL;
-        void *callback_context = NULL;
-        portENTER_CRITICAL(&wifi_trust_state_lock);
-        bool pending = wifi_trust_deadline_state_take_pending(
-            &wifi_trust_deadline_state, &message.epoch);
-        if (pending) {
-            callback = wifi_trust_deadline_callback;
-            callback_context = wifi_trust_deadline_callback_context;
-            wifi_trust_deadline_callback = NULL;
-            wifi_trust_deadline_callback_context = NULL;
-        }
-        portEXIT_CRITICAL(&wifi_trust_state_lock);
-        if (callback != NULL)
-            callback(callback_context, message.epoch);
-    }
-}
-
-static bool wifi_trust_deadline_arm(
-    void *context, uint64_t epoch, uint32_t seconds,
-    wifi_trust_deadline_fn callback, void *callback_context)
-{
-    (void)context;
-    if (epoch == 0U || seconds == 0U || callback == NULL ||
-        wifi_trust_deadline_timer == NULL ||
-        wifi_trust_deadline_operation_mutex == NULL ||
-        xSemaphoreTake(wifi_trust_deadline_operation_mutex,
-                       pdMS_TO_TICKS(WIFI_TRUST_SCAN_TIMEOUT_MS)) != pdTRUE)
-        return false;
-    (void)esp_timer_stop(wifi_trust_deadline_timer);
-    uint64_t delay_us = (uint64_t)seconds * UINT64_C(1000000);
-    uint64_t now_us = (uint64_t)esp_timer_get_time();
-    portENTER_CRITICAL(&wifi_trust_state_lock);
-    bool owned = wifi_trust_deadline_state_arm(
-        &wifi_trust_deadline_state, epoch, now_us, delay_us);
-    if (owned) {
-        wifi_trust_deadline_callback = callback;
-        wifi_trust_deadline_callback_context = callback_context;
-    }
-    portEXIT_CRITICAL(&wifi_trust_state_lock);
-    if (owned && esp_timer_start_once(wifi_trust_deadline_timer,
-                                      delay_us) == ESP_OK) {
-        xSemaphoreGive(wifi_trust_deadline_operation_mutex);
-        return true;
-    }
-    portENTER_CRITICAL(&wifi_trust_state_lock);
-    if (wifi_trust_deadline_state_cancel(&wifi_trust_deadline_state, epoch)) {
-        wifi_trust_deadline_callback = NULL;
-        wifi_trust_deadline_callback_context = NULL;
-    }
-    portEXIT_CRITICAL(&wifi_trust_state_lock);
-    xSemaphoreGive(wifi_trust_deadline_operation_mutex);
-    return false;
-}
-
-static void wifi_trust_deadline_cancel(void *context, uint64_t epoch)
-{
-    (void)context;
-    if (epoch == 0U || wifi_trust_deadline_timer == NULL ||
-        wifi_trust_deadline_operation_mutex == NULL ||
-        xSemaphoreTake(wifi_trust_deadline_operation_mutex,
-                       pdMS_TO_TICKS(WIFI_TRUST_SCAN_TIMEOUT_MS)) != pdTRUE)
-        return;
-    portENTER_CRITICAL(&wifi_trust_state_lock);
-    bool owned = wifi_trust_deadline_state_cancel(
-        &wifi_trust_deadline_state, epoch);
-    if (owned) {
-        wifi_trust_deadline_callback = NULL;
-        wifi_trust_deadline_callback_context = NULL;
-    }
-    portEXIT_CRITICAL(&wifi_trust_state_lock);
-    if (owned) (void)esp_timer_stop(wifi_trust_deadline_timer);
-    xSemaphoreGive(wifi_trust_deadline_operation_mutex);
-}
-
-static bool wifi_trust_output_write(void *context, const char *line,
-                                    size_t length)
-{
-    (void)context;
-    if (line == NULL || length == 0U || length >= WIFI_TRUST_LINE_MAX ||
-        wifi_trust_output_queue == NULL) return false;
-    wifi_trust_output_record_t record = {.length = (uint16_t)length};
-    memcpy(record.bytes, line, length);
-    atomic_fetch_add_explicit(&wifi_trust_output_pending, 1U,
-                              memory_order_acq_rel);
-    bool queued = xQueueSend(wifi_trust_output_queue, &record,
-        pdMS_TO_TICKS(WIFI_TRUST_OUTPUT_TIMEOUT_MS)) == pdTRUE;
-    if (!queued) wifi_trust_output_failed_admission_token = true;
-    return queued;
-}
-
-static bool wifi_trust_output_write_terminal(
-    void *context, const wifi_trust_status_t *status, const char *outcome)
-{
-    (void)context;
-    if (status == NULL || outcome == NULL || wifi_trust_output_queue == NULL)
-        return false;
-    size_t outcome_length = strlen(outcome);
-    if (outcome_length == 0U ||
-        outcome_length >= sizeof(((wifi_trust_output_record_t *)0)->outcome))
-        return false;
-    wifi_trust_output_record_t record = {.terminal = true, .status = *status};
-    memcpy(record.outcome, outcome, outcome_length + 1U);
-    atomic_fetch_add_explicit(&wifi_trust_output_pending, 1U,
-                              memory_order_acq_rel);
-    bool queued = xQueueSend(wifi_trust_output_queue, &record,
-        pdMS_TO_TICKS(WIFI_TRUST_OUTPUT_TIMEOUT_MS)) == pdTRUE;
-    if (!queued) wifi_trust_output_failed_admission_token = true;
-    return queued;
-}
-
-static void wifi_trust_output_complete(void *context, bool accepted)
-{
-    (void)context;
-    if (accepted) {
-        if (wifi_trust_output_failed_admission_token) abort();
-        return;
-    }
-    if (wifi_trust_output_failed_admission_token) {
-        wifi_trust_output_failed_admission_token = false;
-        atomic_fetch_sub_explicit(&wifi_trust_output_pending, 1U,
-                                  memory_order_acq_rel);
-    }
-}
-
-static bool wifi_trust_output_idle(void *context)
-{
-    (void)context;
-    return atomic_load_explicit(&wifi_trust_output_pending,
-                                memory_order_acquire) == 0U;
-}
-
-static bool wifi_trust_output_publish_record(
-    const wifi_trust_output_record_t *record)
-{
-    if (record == NULL || record->length == 0U ||
-        record->length >= WIFI_TRUST_LINE_MAX) return false;
-    int written = uart_write_bytes(UART_NUM_0, record->bytes, record->length);
-    return written == (int)record->length;
-}
-
-static void wifi_trust_output_publisher(void *context)
-{
-    (void)context;
-    wifi_trust_output_record_t record;
-    for (;;) {
-        if (xQueueReceive(wifi_trust_output_queue, &record,
-                          pdMS_TO_TICKS(1000U)) != pdTRUE)
-            continue;
-        if (record.terminal) {
-            int length = wifi_trust_format_terminal_for_output(
-                record.bytes, sizeof(record.bytes), &record.status,
-                record.outcome);
-            record.length = length > 0 ? (uint16_t)length : 0U;
-        }
-        bool published = wifi_trust_output_publish_record(&record);
-        memset(&record, 0, sizeof(record));
-        if (!published) wifi_trust_report_output_failure();
-        atomic_fetch_sub_explicit(&wifi_trust_output_pending, 1U,
-                                  memory_order_acq_rel);
-    }
-}
-
-static bool wifi_trust_output_enter(void *context, uint32_t timeout_ms)
-{
-    (void)context;
-    return wifi_trust_output_mutex != NULL &&
-           xSemaphoreTake(wifi_trust_output_mutex,
-                          pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
-}
-
-static void wifi_trust_output_leave(void *context)
-{
-    (void)context;
-    if (wifi_trust_output_mutex == NULL ||
-        xSemaphoreGive(wifi_trust_output_mutex) != pdTRUE)
-        abort();
-}
-
-static bool wifi_trust_arena_acquire(void *context, size_t size, void **arena)
-{
-    (void)context;
-    if (arena == NULL || size == 0U || size > WIFI_TRUST_ARENA_MAX_BYTES)
-        return false;
-    void *memory = heap_caps_calloc(
-        1U, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (memory == NULL) return false;
-    *arena = memory;
-    return true;
-}
-
-static void wifi_trust_arena_release(void *context, void *arena, size_t size)
-{
-    (void)context;
-    volatile uint8_t *bytes = arena;
-    for (size_t i = 0; bytes != NULL && i < size; ++i) bytes[i] = 0U;
-    heap_caps_free(arena);
-}
-
-static bool wifi_trust_store_enter(void *context)
-{
-    (void)context;
-    if (wifi_trust_storage_mutex == NULL ||
-        xSemaphoreTake(wifi_trust_storage_mutex,
-                       pdMS_TO_TICKS(WIFI_TRUST_SCAN_TIMEOUT_MS)) != pdTRUE)
-        return false;
-    if (init_sd_card() != ESP_OK ||
-        !sd_mkdir_recursive("/sdcard/lab/wifi-trust")) {
-        xSemaphoreGive(wifi_trust_storage_mutex);
-        return false;
-    }
-    return true;
-}
-
-static bool wifi_trust_store_enter_readonly(void *context)
-{
-    (void)context;
-    if (wifi_trust_storage_mutex == NULL ||
-        xSemaphoreTake(wifi_trust_storage_mutex,
-                       pdMS_TO_TICKS(WIFI_TRUST_SCAN_TIMEOUT_MS)) != pdTRUE)
-        return false;
-    if (init_sd_card() != ESP_OK) {
-        xSemaphoreGive(wifi_trust_storage_mutex);
-        return false;
-    }
-    return true;
-}
-
-static void wifi_trust_store_leave(void *context)
-{
-    (void)context;
-    if (wifi_trust_storage_mutex == NULL ||
-        xSemaphoreGive(wifi_trust_storage_mutex) != pdTRUE)
-        abort();
-}
-
-static wifi_trust_io_result_t wifi_trust_store_open(
-    void *context, const char *path, bool truncate, void **handle)
-{
-    (void)context;
-    if (path == NULL || handle == NULL) return WIFI_TRUST_IO_ERROR;
-    errno = 0;
-    FILE *file = fopen(path, truncate ? "wb+" : "rb");
-    if (file == NULL)
-        return errno == ENOENT ? WIFI_TRUST_IO_MISSING : WIFI_TRUST_IO_ERROR;
-    *handle = file;
-    return WIFI_TRUST_IO_OK;
-}
-
-static wifi_trust_io_result_t wifi_trust_store_read(
-    void *handle, uint8_t *out, size_t capacity, size_t *actual)
-{
-    if (handle == NULL || out == NULL || actual == NULL)
-        return WIFI_TRUST_IO_ERROR;
-    *actual = fread(out, 1U, capacity, handle);
-    if (*actual != 0U) return WIFI_TRUST_IO_OK;
-    return feof(handle) ? WIFI_TRUST_IO_EOF : WIFI_TRUST_IO_ERROR;
-}
-
-static wifi_trust_io_result_t wifi_trust_store_write(
-    void *handle, const uint8_t *data, size_t length, size_t *actual)
-{
-    if (handle == NULL || data == NULL || actual == NULL)
-        return WIFI_TRUST_IO_ERROR;
-    *actual = fwrite(data, 1U, length, handle);
-    return *actual == length ? WIFI_TRUST_IO_OK : WIFI_TRUST_IO_ERROR;
-}
-
-static wifi_trust_io_result_t wifi_trust_store_flush(void *handle)
-{
-    return handle != NULL && fflush(handle) == 0 ?
-           WIFI_TRUST_IO_OK : WIFI_TRUST_IO_ERROR;
-}
-
-static wifi_trust_io_result_t wifi_trust_store_sync(void *handle)
-{
-    if (handle == NULL) return WIFI_TRUST_IO_ERROR;
-    int descriptor = fileno(handle);
-    return descriptor >= 0 && fsync(descriptor) == 0 ?
-           WIFI_TRUST_IO_OK : WIFI_TRUST_IO_ERROR;
-}
-
-static wifi_trust_io_result_t wifi_trust_store_close(void *handle)
-{
-    return handle != NULL && fclose(handle) == 0 ?
-           WIFI_TRUST_IO_OK : WIFI_TRUST_IO_ERROR;
-}
-
-static wifi_trust_path_state_t wifi_trust_store_path_state(
-    void *context, const char *path)
-{
-    (void)context;
-    struct stat st;
-    if (path == NULL) return WIFI_TRUST_PATH_ERROR;
-    if (stat(path, &st) == 0)
-        return S_ISREG(st.st_mode) ? WIFI_TRUST_PATH_FILE :
-                                    WIFI_TRUST_PATH_OTHER;
-    return errno == ENOENT ? WIFI_TRUST_PATH_MISSING : WIFI_TRUST_PATH_ERROR;
-}
-
-static bool wifi_trust_store_rename(void *context, const char *from,
-                                    const char *to)
-{
-    (void)context;
-    return from != NULL && to != NULL && rename(from, to) == 0;
-}
-
-static bool wifi_trust_store_remove(void *context, const char *path)
-{
-    (void)context;
-    if (path == NULL) return false;
-    return unlink(path) == 0 || errno == ENOENT;
-}
-
-static bool wifi_trust_sd_sync_checked(void *context)
-{
-    (void)context;
-    return sd_sync_checked();
-}
-
-static fs_publish_result_t wifi_trust_store_publish_staged(
-    void *context, const char *stage, const char *target,
-    const char *backup, bool replace)
-{
-    (void)context;
-    return fs_publish_staged(stage, target, backup, replace, NULL);
-}
-
-static fs_recovery_result_t wifi_trust_store_recover_staged(
-    void *context, const char *stage, const char *target, const char *backup)
-{
-    (void)context;
-    return fs_recover_staged(stage, target, backup, NULL);
-}
-
-static bool wifi_trust_meta_snapshot(void *context,
-                                     wifi_trust_store_meta_t *meta)
-{
-    (void)context;
-    if (meta == NULL) return false;
-    memset(meta, 0, sizeof(*meta));
-    memcpy(meta->boot_id, wifi_trust_boot_id, sizeof(meta->boot_id));
-    meta->created_monotonic_us = (uint64_t)esp_timer_get_time();
-    return true;
-}
-
-static const wifi_trust_runtime_hooks_t wifi_trust_runtime_hooks = {
-    .enter = wifi_trust_hook_enter,
-    .leave = wifi_trust_hook_leave,
-    .current_channel = wifi_trust_current_channel,
-    .scan_snapshot = wifi_trust_scan_snapshot,
-    .monotonic_us = wifi_trust_monotonic_us,
-    .status_snapshot = wifi_trust_runtime_status_snapshot,
-    .start = wifi_trust_runtime_start,
-    .stop = wifi_trust_runtime_stop,
-    .deadline_arm = wifi_trust_deadline_arm,
-    .deadline_cancel = wifi_trust_deadline_cancel,
-};
-
-static const wifi_trust_storage_hooks_t wifi_trust_storage_hooks = {
-    .arena_acquire = wifi_trust_arena_acquire,
-    .arena_release = wifi_trust_arena_release,
-    .meta_snapshot = wifi_trust_meta_snapshot,
-    .store = {
-        .enter = wifi_trust_store_enter,
-        .leave = wifi_trust_store_leave,
-        .open = wifi_trust_store_open,
-        .read = wifi_trust_store_read,
-        .write = wifi_trust_store_write,
-        .flush = wifi_trust_store_flush,
-        .sync = wifi_trust_store_sync,
-        .close = wifi_trust_store_close,
-        .path_state = wifi_trust_store_path_state,
-        .rename_path = wifi_trust_store_rename,
-        .remove_path = wifi_trust_store_remove,
-        .sync_volume = wifi_trust_sd_sync_checked,
-        .publish_staged = wifi_trust_store_publish_staged,
-        .recover_staged = wifi_trust_store_recover_staged,
-    },
-};
-
-static const wifi_trust_store_ops_t wifi_trust_readonly_storage_ops = {
-    .enter = wifi_trust_store_enter_readonly,
-    .leave = wifi_trust_store_leave,
-    .open = wifi_trust_store_open,
-    .read = wifi_trust_store_read,
-    .close = wifi_trust_store_close,
-};
-
-static const wifi_trust_output_hooks_t wifi_trust_output_hooks = {
-    .enter = wifi_trust_output_enter,
-    .leave = wifi_trust_output_leave,
-    .write = wifi_trust_output_write,
-    .write_terminal = wifi_trust_output_write_terminal,
-    .complete = wifi_trust_output_complete,
-    .idle = wifi_trust_output_idle,
-};
-
-static const esp_timer_create_args_t wifi_trust_deadline_timer_args = {
-    .callback = wifi_trust_deadline_timer_callback,
-    .name = "wifi_trust_deadline",
-};
 
 static void analyzer_legacy_scan_finished(void)
 {
@@ -6310,92 +3948,6 @@ static void led_status_wps_verified(void) {
 
 static void led_status_handshake_saved(void) {
     led_status_notify_event(LED_STATUS_EVENT_HANDSHAKE_SAVED);
-}
-
-static led_status_event_t wifi_shield_presentation_led_event(
-    wifi_shield_presentation_indicator_t indicator)
-{
-    static const led_status_event_t events[] = {
-        [WIFI_SHIELD_PRESENTATION_INFO] = LED_STATUS_EVENT_SHIELD_INFO,
-        [WIFI_SHIELD_PRESENTATION_WARN] = LED_STATUS_EVENT_SHIELD_WARN,
-        [WIFI_SHIELD_PRESENTATION_ALERT] = LED_STATUS_EVENT_SHIELD_ALERT,
-        [WIFI_SHIELD_PRESENTATION_DECOY_TX] =
-            LED_STATUS_EVENT_SHIELD_DECOY_TX,
-    };
-    return indicator < WIFI_SHIELD_PRESENTATION_INDICATOR_COUNT ?
-        events[indicator] : LED_STATUS_EVENT_COUNT;
-}
-
-static void wifi_shield_presentation_task(void *context)
-{
-    (void)context;
-    uint32_t observed[WIFI_SHIELD_PRESENTATION_INDICATOR_COUNT] = {0};
-    uint32_t last_session_id = 0U;
-    uint32_t last_revision = 0U;
-    bool was_active = false;
-    for (;;) {
-        wifi_shield_presentation_snapshot_t snapshot;
-        wifi_shield_presentation_get(&snapshot);
-        if (snapshot.session_id != last_session_id ||
-            snapshot.revision != last_revision) {
-            if (snapshot.session_id != last_session_id)
-                memset(observed, 0, sizeof(observed));
-            bool active = snapshot.armed &&
-                (snapshot.running || snapshot.stopping);
-            atomic_store_explicit(
-                &wifi_shield_presentation_monitor,
-                snapshot.armed && snapshot.running, memory_order_release);
-            for (wifi_shield_presentation_indicator_t indicator =
-                     WIFI_SHIELD_PRESENTATION_INFO;
-                 indicator < WIFI_SHIELD_PRESENTATION_INDICATOR_COUNT;
-                 ++indicator) {
-                uint32_t current = snapshot.indicator_counts[indicator];
-                if (active && current > observed[indicator]) {
-                    led_status_event_t event =
-                        wifi_shield_presentation_led_event(indicator);
-                    if (event < LED_STATUS_EVENT_COUNT)
-                        led_status_notify_event(event);
-                }
-                if (active) observed[indicator] = current;
-            }
-            if (active) {
-                wifi_shield_oled_lines_t lines;
-                if (wifi_shield_presentation_format_oled(&snapshot, &lines)) {
-                    oled_display_update_full(lines.line[0], lines.line[1],
-                                             lines.line[2], lines.line[3]);
-                }
-            } else if (was_active) {
-                oled_display_update_full("> STOPPED", "  All ops halted",
-                                         "", "  > Idle");
-            }
-            was_active = active;
-            last_session_id = snapshot.session_id;
-            last_revision = snapshot.revision;
-        }
-        vTaskDelay(pdMS_TO_TICKS(25U));
-    }
-}
-
-static bool wifi_shield_presentation_start(void)
-{
-    if (wifi_shield_presentation_task_handle != NULL) return true;
-    if (oled_display_get_type() == DISPLAY_NONE) return false;
-    wifi_shield_presentation_task_stack = feature_psram_aligned_calloc(
-        portBYTE_ALIGNMENT, WIFI_SHIELD_PRESENTATION_TASK_STACK_DEPTH,
-        sizeof(*wifi_shield_presentation_task_stack),
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (wifi_shield_presentation_task_stack == NULL) return false;
-    wifi_shield_presentation_task_handle = xTaskCreateStatic(
-        wifi_shield_presentation_task, "wifi_shield_ui",
-        WIFI_SHIELD_PRESENTATION_TASK_STACK_DEPTH, NULL, 3,
-        wifi_shield_presentation_task_stack,
-        &wifi_shield_presentation_task_storage);
-    if (wifi_shield_presentation_task_handle == NULL) {
-        feature_psram_free(wifi_shield_presentation_task_stack);
-        wifi_shield_presentation_task_stack = NULL;
-        return false;
-    }
-    return true;
 }
 
 #define LED_NVS_NAMESPACE "ledcfg"
@@ -6701,7 +4253,6 @@ static const char* boot_allowed_commands[] = {
     "start_gps_raw",
     "start_wardrive",
     "deauth_detector",
-    "deauth_detector_v2",
     "list_sd",
     "select_html",
     "start_portal"
@@ -6947,18 +4498,6 @@ static void deauth_detector_channel_hop(void);
 static void deauth_detector_reset_events(void);
 static void deauth_detector_close_events(void);
 static void deauth_detector_process_events(void);
-static bool deauth_detector_v2_profile_validate(void *opaque);
-static void deauth_detector_v2_profile_wipe(void *opaque);
-static bool deauth_detector_v2_profile_consume(
-    void *opaque, const wifi_security_frame_slot_t *slot,
-    const wifi_security_decoded_t *decoded);
-static void deauth_detector_v2_profile_uncertainty(
-    void *opaque, wifi_security_session_result_t result, bool owned);
-static bool deauth_detector_v2_borrowed_receive(
-    void *opaque, uint32_t runtime_generation,
-    const wifi_security_rx_view_t *observation);
-static void deauth_detector_v2_worker_poll(void *opaque);
-static bool deauth_detector_stop_v2_profile(uint32_t timeout_ms);
 static bool zig_recon_radio_busy(char *reason, size_t reason_len);
 // BLE scanner functions (NimBLE)
 static int cmd_scan_bt(int argc, char **argv);
@@ -7322,14 +4861,6 @@ static void wifi_event_handler(void *event_handler_arg,
         }
         case WIFI_EVENT_SCAN_DONE: {
             const wifi_event_sta_scan_done_t *e = (const wifi_event_sta_scan_done_t *)event_data;
-            bool detector_targeted_scan = false;
-            portENTER_CRITICAL(&detector_event_lock);
-            if (detector_targeted_scan_events_pending) {
-                --detector_targeted_scan_events_pending;
-                detector_targeted_scan = true;
-            }
-            portEXIT_CRITICAL(&detector_event_lock);
-            if (detector_targeted_scan) break;
             if (wifi_analyzer_on_scan_done(e)) break;
             bool suppress_scan_logs = periodic_rescan_in_progress || wardrive_active || channel_view_scan_mode || g_scan_teardown_in_progress;
 
@@ -19078,43 +16609,12 @@ static int cmd_start_beacon_spam_ssids(int argc, char **argv) {
     return start_beacon_spam_internal();
 }
 
-static bool deauth_detector_stop_defence_session(uint32_t dropped,
-                                                 bool restored) {
-    if (detector_defence_lease_generation == 0U &&
-        !detector_defence_runtime.started) return true;
-    janos_radio_lease_snapshot_t snapshot =
-        janos_radio_lease_snapshot(&janos_radio_lease);
-    bool quarantined = detector_defence_lease_generation != 0U &&
-        snapshot.owner == JANOS_RADIO_OWNER_DEFENCE &&
-        snapshot.generation == detector_defence_lease_generation &&
-        snapshot.state == JANOS_RADIO_LEASE_QUARANTINED;
-    bool cancelled = detector_defence_lease_generation == 0U || quarantined ||
-        janos_radio_lease_request_cancel(
-            &janos_radio_lease, JANOS_RADIO_OWNER_DEFENCE,
-            detector_defence_lease_generation);
-    deauth_defence_runtime_request_stop(&detector_defence_runtime);
-    bool joined = deauth_defence_runtime_join(&detector_defence_runtime, 0U);
-    if (!joined) return false;
-    deauth_defence_runtime_quiesce(&detector_defence_runtime);
-    bool cleanup = detector_defence_lease_generation == 0U ||
-        janos_radio_lease_begin_cleanup(
-            &janos_radio_lease, JANOS_RADIO_OWNER_DEFENCE,
-            detector_defence_lease_generation);
-    bool released = detector_defence_lease_generation == 0U ||
-        (cleanup && janos_radio_lease_finish_cleanup(
-            &janos_radio_lease, JANOS_RADIO_OWNER_DEFENCE,
-            detector_defence_lease_generation, restored));
-    if (released) {
-        deauth_defence_runtime_finish_stop(&detector_defence_runtime, dropped);
-        detector_defence_lease_generation = 0U;
-        detector_defence_restore_valid = false;
-    }
-    return cancelled && joined && cleanup && released;
-}
+
 
 static int cmd_stop(int argc, char **argv) {
     (void)argc; (void)argv;
-    if (!wifi_shield_stop(5000)) return 1;
+    /* Defense owns the shared callback and worker until its session is drained. */
+    if (!defense_stop(5000)) return 1;
     if (!janos_wps_runtime_stop(5000)) {
         printf("{\"schema_version\":1,\"record_type\":\"terminal\","
                "\"operation\":\"stop\",\"operation_result\":\"wps_not_quiescent\"}\n");
@@ -19129,15 +16629,6 @@ static int cmd_stop(int argc, char **argv) {
     }
     /* Feature-local cancellation covers pre-runtime Start; the generic gate
      * remains for future security modules and already-borrowed contexts. */
-    if (!wps_guard_stop(5000)) return 1;
-    if (!sae_guard_stop(5000)) return 1;
-    if (!wifi_trust_stop(5000)) return 1;
-    bool deauth_v2_was_active = wifi_shield_deauth_profile_pending();
-    portENTER_CRITICAL(&detector_event_lock);
-    deauth_v2_was_active = deauth_v2_was_active ||
-        detector_v2_context != NULL;
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (!deauth_detector_stop_v2_profile(5000)) return 1;
     if (!wifi_security_runtime_stop(5000)) return 1;
     MY_LOG_INFO(TAG, "Stop command received - stopping all operations...");
     crack_worker_cancel_all();
@@ -19503,67 +16994,30 @@ static int cmd_stop(int argc, char **argv) {
     }
     
     // Stop deauth_detector if active
-    if (deauth_detector_active || deauth_detector_task_handle != NULL ||
-        detector_defence_runtime.started ||
-        detector_defence_lease_generation != 0U) {
+    if (deauth_detector_active || deauth_detector_task_handle != NULL) {
         MY_LOG_INFO(TAG, "Stopping Deauth Detector task...");
-        bool defence_session = detector_defence_runtime.started ||
-            detector_defence_lease_generation != 0U;
-        uint32_t defence_dropped = 0U;
-        if (defence_session) {
-            portENTER_CRITICAL(&detector_event_lock);
-            defence_dropped = detector_dropped_total;
-            portEXIT_CRITICAL(&detector_event_lock);
-        }
         deauth_detector_active = false;
         deauth_detector_close_events();
-        if (!deauth_v2_was_active) {
-            if (defence_session) {
-                (void)janos_radio_lease_request_cancel(
-                    &janos_radio_lease, JANOS_RADIO_OWNER_DEFENCE,
-                    detector_defence_lease_generation);
-                deauth_defence_runtime_request_stop(&detector_defence_runtime);
-            }
-            if (deauth_detector_task_handle != NULL) {
-                xTaskNotifyGive(deauth_detector_task_handle);
-            }
-            esp_wifi_set_promiscuous(false);
-            esp_wifi_set_promiscuous_rx_cb(NULL);
+        if (deauth_detector_task_handle != NULL)
+            xTaskNotifyGive(deauth_detector_task_handle);
+        esp_wifi_set_promiscuous(false);
+        esp_wifi_set_promiscuous_rx_cb(NULL);
 
-            // Wait a bit for the legacy detector task to finish.
-            for (int i = 0;
-                 i < 20 && deauth_detector_task_handle != NULL; i++) {
-                vTaskDelay(pdMS_TO_TICKS(50));
-            }
-
-            // Force delete if the legacy task is still running.
-            if (deauth_detector_task_handle != NULL && defence_session) {
-                MY_LOG_INFO(
-                    TAG,
-                    "[DETECTOR_DEFENCE] stop_pending reason=worker_not_quiescent");
-                return 1;
-            }
-            if (deauth_detector_task_handle != NULL) {
-                vTaskDelete(deauth_detector_task_handle);
-                deauth_detector_task_handle = NULL;
-                MY_LOG_INFO(TAG,
-                            "Deauth Detector task forcefully stopped.");
-            }
-
-            esp_wifi_set_promiscuous(false);
-            if (defence_session) {
-                bool restored = detector_defence_restore_valid &&
-                    esp_wifi_set_channel(detector_defence_restore_channel,
-                                         detector_defence_restore_secondary) == ESP_OK;
-                if (!deauth_detector_stop_defence_session(defence_dropped,
-                                                           restored)) {
-                    MY_LOG_INFO(
-                        TAG,
-                        "[DETECTOR_DEFENCE] stop_pending reason=radio_restore");
-                    return 1;
-                }
-            }
+        // Wait a bit for the legacy detector task to finish.
+        for (int i = 0;
+             i < 20 && deauth_detector_task_handle != NULL; i++) {
+            vTaskDelay(pdMS_TO_TICKS(50));
         }
+
+        // Force delete if the legacy task is still running.
+        if (deauth_detector_task_handle != NULL) {
+            vTaskDelete(deauth_detector_task_handle);
+            deauth_detector_task_handle = NULL;
+            MY_LOG_INFO(TAG,
+                        "Deauth Detector task forcefully stopped.");
+        }
+
+        esp_wifi_set_promiscuous(false);
         
         // Reset channel state
         deauth_detector_channel_index = 0;
@@ -24267,208 +21721,101 @@ static int cmd_start_sniffer_dog(int argc, char **argv) {
     return 0;
 }
 
-static bool detector_defence_random_adapter(void *opaque, uint8_t *out,
-                                            size_t length) {
-    (void)opaque;
-    if (!out || !length) return false;
-    esp_fill_random(out, length);
-    return true;
-}
 
-static int detector_defence_tune_adapter(void *opaque, uint8_t channel) {
-    (void)opaque;
-    bool tuned = wifi_shield_deauth_profile_retune(channel);
-    if (tuned) deauth_detector_current_channel = channel;
-    return tuned ? 0 : -1;
-}
 
-static int detector_defence_radio_enter_adapter(void *opaque,
-                                                uint8_t channel) {
-    detector_v2_context_t *context = opaque;
-    bool immutable_target_channel = false;
-    if (context != NULL && context == detector_v2_context)
-        for (size_t i = 0U; i < context->defence_target_count; ++i)
-            immutable_target_channel = immutable_target_channel ||
-                context->defence_targets[i].channel == channel;
-    if (!immutable_target_channel ||
-        !wifi_shield_deauth_profile_radio_enter(
-            channel, &context->defence_radio_token)) {
-        return -1;
-    }
-    deauth_detector_current_channel = channel;
-    return 0;
-}
 
-static int detector_defence_radio_leave_adapter(void *opaque) {
-    detector_v2_context_t *context = opaque;
-    if (context == NULL || context != detector_v2_context) return -1;
-    return wifi_shield_deauth_profile_radio_leave(
-               &context->defence_radio_token) ? 0 : -1;
-}
 
-static int detector_defence_tx_adapter(void *opaque, const uint8_t *frame,
-                                       size_t length, bool en_sys_seq) {
-    (void)opaque;
-    if (!frame || length == 0U || length > INT_MAX) return -1;
-    return esp_wifi_80211_tx(WIFI_IF_STA, frame, (int)length, en_sys_seq) ==
-                   ESP_OK ? 0 : -1;
-}
 
-static int64_t detector_defence_now_adapter(void *opaque) {
-    (void)opaque;
-    return esp_timer_get_time();
-}
 
-static void detector_defence_notify_adapter(void *opaque) {
-    (void)opaque;
-    if (deauth_detector_task_handle != NULL) {
-        xTaskNotifyGive(deauth_detector_task_handle);
-    }
-}
 
-static void detector_defence_telemetry_adapter(void *opaque,
-                                               const char *line) {
-    (void)opaque;
-    if (line) MY_LOG_INFO(TAG, "%s", line);
-}
 
-static bool deauth_detector_retained_profile_blocks_start(void) {
-    portENTER_CRITICAL(&detector_event_lock);
-    bool blocked = !deauth_detector_active &&
-        (detector_v2_context != NULL ||
-         wifi_shield_deauth_profile_pending());
-    portEXIT_CRITICAL(&detector_event_lock);
-    return blocked;
-}
 
-static bool deauth_detector_stop_v2_profile(uint32_t timeout_ms) {
-    portENTER_CRITICAL(&detector_event_lock);
-    detector_v2_context_t *context = detector_v2_context;
-    bool owns_profile = detector_v2_context != NULL;
-    if (owns_profile) detector_accepting = false;
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (context != NULL && context->scan_token.held) {
-        bool aborted = wifi_shield_abort_deauth_scan(&context->scan_token,
-                                                     timeout_ms);
-        if (aborted && context == detector_v2_context)
-            deauth_detector_v2_context_release(context);
-        return aborted;
-    }
-    if (owns_profile && detector_defence_runtime.started)
-        deauth_defence_runtime_request_stop(&detector_defence_runtime);
-    return wifi_shield_stop_deauth_profile(timeout_ms);
-}
 
-static int cmd_deauth_detector_impl(int argc, char **argv, bool details) {
+
+
+
+
+
+
+
+
+
+
+static int cmd_deauth_detector(int argc, char **argv)
+{
     deauth_detector_cli_t cli = {0};
-    deauth_cli_result_t cli_result =
-        deauth_defence_parse_cli(argc, argv, details, &cli);
-    if (cli_result != DEAUTH_CLI_OK) {
-        MY_LOG_INFO(TAG, "%s", deauth_defence_cli_error(cli_result));
+    deauth_cli_result_t parsed = deauth_defence_parse_cli(argc, argv, false, &cli);
+    if (parsed != DEAUTH_CLI_OK) {
+        MY_LOG_INFO(TAG, "%s", deauth_defence_cli_error(parsed));
         return 1;
     }
-    const bool trace = cli.trace;
-    const bool defence = cli.defence;
-    const int argument_count = cli.argument_count;
     const bool watch_only = cli.watch_only;
+    const int argument_count = cli.argument_count;
     for (int i = 1; i < argument_count; ++i) {
         if (!argv[i] ||
             (argv[i][0] == '-' && argv[i][1] == '-' &&
              (!watch_only || i != 1))) {
-            MY_LOG_INFO(TAG,
-                        "Invalid detector option; use --only before scan indices.");
+            MY_LOG_INFO(TAG, "Invalid detector option; use --only before scan indices.");
             return 1;
         }
     }
     if (watch_only && argument_count < 3) {
-        if (details) {
-            MY_LOG_INFO(TAG, "Usage: deauth_detector_v2 --only <scan-index> [scan-index ...]");
-        } else {
-            MY_LOG_INFO(TAG, "Usage: deauth_detector --only <scan-index> [scan-index ...]");
-        }
-        return 1;
-    }
-    if (deauth_detector_retained_profile_blocks_start()) {
-        MY_LOG_INFO(TAG,
-                    "Deauth detector cleanup pending. Use 'stop' and retry.");
+        MY_LOG_INFO(TAG, "Usage: deauth_detector --only <scan-index> [scan-index ...]");
         return 1;
     }
     oled_display_update_full("> Deauth Detect", "  Monitoring...", "  All channels", "  Passive scan");
-    log_memory_info(details ? "deauth_detector_v2" : "deauth_detector");
-    
-    // Active Defence validates a fresh allowlist and reserves the radio first.
-    if (!defence && !ensure_wifi_mode()) {
-        return 1;
-    }
-    
-    // Reset stop flag at the beginning of operation
+    log_memory_info("deauth_detector");
+    if (!ensure_wifi_mode()) return 1;
     operation_stop_requested = false;
-    
     if (deauth_detector_active) {
         MY_LOG_INFO(TAG, "Deauth detector already active. Use 'stop' to stop it first.");
         return 1;
     }
-    
     if (sniffer_active) {
         MY_LOG_INFO(TAG, "Regular sniffer is active. Use 'stop' to stop it first.");
         return 1;
     }
-    
     if (sniffer_dog_active) {
         MY_LOG_INFO(TAG, "Sniffer Dog is active. Use 'stop' to stop it first.");
         return 1;
     }
-    
-    // Reset selected mode state
+
     deauth_detector_selected_mode = false;
     deauth_detector_selected_channels_count = 0;
-    memset(deauth_detector_selected_channels, 0, sizeof(deauth_detector_selected_channels));
+    memset(deauth_detector_selected_channels, 0,
+           sizeof(deauth_detector_selected_channels));
     deauth_target_filter_t requested_watch = {0};
-    deauth_defence_runtime_target_t defence_targets[DEAUTH_DEFENCE_RUNTIME_TARGETS] = {0};
-    size_t defence_target_count = 0U;
     uint16_t selected_scan_count = 0;
     bool watch_scan_locked = false;
-    wifi_shield_deauth_scan_token_t *deauth_scan_token = NULL;
     if (watch_only) {
         deauth_detector_reset_events();
         if (!g_scan_results_mutex ||
             xSemaphoreTake(g_scan_results_mutex, portMAX_DELAY) != pdTRUE) {
             MY_LOG_INFO(TAG, "Scan results unavailable. Detector not started.");
-            goto watch_prepare_failed;
+            goto prepare_failed;
         }
         watch_scan_locked = true;
     }
-    
-    // Bare indices retain channel-only selection. --only also selects exact BSSIDs.
+
     if (argument_count > 1) {
         if (!g_scan_done || g_scan_count == 0 ||
             (watch_only && (g_scan_in_progress || !g_scan_records_valid ||
                             g_scan_count > MAX_AP_CNT))) {
-            if (watch_only) {
+            if (watch_only)
                 MY_LOG_INFO(TAG, "No completed scan results available. Run 'scan_networks' first.");
-            } else {
+            else
                 MY_LOG_INFO(TAG, "No scan results available. Run 'scan_networks' first.");
-            }
-            if (watch_only) goto watch_prepare_failed;
-            return 1;
+            goto prepare_failed;
         }
         selected_scan_count = g_scan_count;
-        
         MY_LOG_INFO(TAG, "Starting Deauth Detector in SELECTED mode...");
-        
-        // Parse indices and extract unique channels
-        for (int i = watch_only ? 2 : 1; i < argument_count; i++) {
+        for (int i = watch_only ? 2 : 1; i < argument_count; ++i) {
             size_t idx;
-            if (watch_only || details) {
+            if (watch_only) {
                 if (!deauth_target_parse_index(argv[i], selected_scan_count, &idx)) {
-                    if (watch_only) {
-                        MY_LOG_INFO(TAG, "Invalid watch index '%.32s' (valid: 1-%u). Detector not started.",
-                                    argv[i], (unsigned)selected_scan_count);
-                        goto watch_prepare_failed;
-                    }
-                    MY_LOG_INFO(TAG, "Invalid detector index '%.32s' (valid: 1-%u). Detector not started.",
+                    MY_LOG_INFO(TAG, "Invalid watch index '%.32s' (valid: 1-%u). Detector not started.",
                                 argv[i], (unsigned)selected_scan_count);
-                    return 1;
+                    goto prepare_failed;
                 }
             } else {
                 int user_idx = atoi(argv[i]);
@@ -24480,34 +21827,16 @@ static int cmd_deauth_detector_impl(int argc, char **argv, bool details) {
                 idx = (size_t)legacy_idx;
             }
             wifi_ap_record_t *ap = &g_scan_results[idx];
-            if (watch_only) {
-                size_t prior_count = requested_watch.count;
-                if (!deauth_target_add(&requested_watch, ap->bssid)) {
-                    MY_LOG_INFO(TAG, "Too many APs selected (maximum %u). Detector not started.",
-                                (unsigned)DEAUTH_TARGET_MAX);
-                    goto watch_prepare_failed;
-                }
-                if (defence && requested_watch.count > prior_count) {
-                    deauth_defence_runtime_target_t *target =
-                        &defence_targets[defence_target_count++];
-                    memcpy(target->bssid, ap->bssid, sizeof(target->bssid));
-                    target->channel = (uint8_t)ap->primary;
-                    target->wpa2_psk_ccmp =
-                        ap->authmode == WIFI_AUTH_WPA2_PSK &&
-                        ap->pairwise_cipher == WIFI_CIPHER_TYPE_CCMP;
-                }
+            if (watch_only && !deauth_target_add(&requested_watch, ap->bssid)) {
+                MY_LOG_INFO(TAG, "Too many APs selected (maximum %u). Detector not started.",
+                            (unsigned)DEAUTH_TARGET_MAX);
+                goto prepare_failed;
             }
             int channel = ap->primary;
-            
-            // Check if channel already in list
             bool channel_exists = false;
-            for (int j = 0; j < deauth_detector_selected_channels_count; j++) {
-                if (deauth_detector_selected_channels[j] == channel) {
+            for (int j = 0; j < deauth_detector_selected_channels_count; ++j)
+                if (deauth_detector_selected_channels[j] == channel)
                     channel_exists = true;
-                    break;
-                }
-            }
-            
             if (!channel_exists && deauth_detector_selected_channels_count < MAX_AP_CNT) {
                 deauth_detector_selected_channels[deauth_detector_selected_channels_count++] = channel;
                 if (!watch_only) MY_LOG_INFO(TAG, "  Added: %s (ch %d)", ap->ssid, channel);
@@ -24516,19 +21845,10 @@ static int cmd_deauth_detector_impl(int argc, char **argv, bool details) {
         if (deauth_detector_selected_channels_count == 0 ||
             (watch_only && requested_watch.count == 0)) {
             MY_LOG_INFO(TAG, "No valid channels selected. Aborting.");
-            if (watch_only) goto watch_prepare_failed;
-            return 1;
+            goto prepare_failed;
         }
-        
         deauth_detector_selected_mode = true;
         if (watch_only) {
-            if (details && detector_v2_context == NULL &&
-                !deauth_detector_v2_context_acquire()) {
-                MY_LOG_INFO(TAG,
-                            "Detector V2 PSRAM context allocation failed.");
-                goto watch_prepare_failed;
-            }
-            // One scan mutex hold covers index resolution and all displayed target data.
             portENTER_CRITICAL(&detector_event_lock);
             detector_cache_count = selected_scan_count;
             for (size_t i = 0; i < detector_cache_count; ++i) {
@@ -24543,126 +21863,46 @@ static int cmd_deauth_detector_impl(int argc, char **argv, bool details) {
             xSemaphoreGive(g_scan_results_mutex);
             watch_scan_locked = false;
         }
-        
-        // Build channel list string for display
         char channel_list[128] = {0};
         int offset = 0;
-        for (int i = 0; i < deauth_detector_selected_channels_count && offset < 120; i++) {
+        for (int i = 0; i < deauth_detector_selected_channels_count && offset < 120; ++i)
             offset += snprintf(channel_list + offset, sizeof(channel_list) - offset,
-                             "%d%s", deauth_detector_selected_channels[i],
-                             (i < deauth_detector_selected_channels_count - 1) ? ", " : "");
-        }
-        MY_LOG_INFO(TAG, "Monitoring %d channel(s): [%s]", deauth_detector_selected_channels_count, channel_list);
-        
+                               "%d%s", deauth_detector_selected_channels[i],
+                               i + 1 < deauth_detector_selected_channels_count ? ", " : "");
+        MY_LOG_INFO(TAG, "Monitoring %d channel(s): [%s]",
+                    deauth_detector_selected_channels_count, channel_list);
     } else {
-        // MODE A: No arguments - scan first, then monitor all channels
         MY_LOG_INFO(TAG, "Starting Deauth Detector in SCAN mode...");
         MY_LOG_INFO(TAG, "Scanning networks first...");
-
-        if (details) {
-            if (detector_v2_context == NULL &&
-                !deauth_detector_v2_context_acquire()) {
-                MY_LOG_INFO(TAG,
-                            "Detector V2 PSRAM context allocation failed.");
-                goto watch_prepare_failed;
-            }
-            deauth_scan_token = &detector_v2_context->scan_token;
-            if (!wifi_shield_reserve_deauth_scan(deauth_scan_token)) {
-                MY_LOG_INFO(TAG, "Detector receiver setup failed: profile_%d",
-                            (int)WIFI_SECURITY_SESSION_BUSY);
-                goto watch_prepare_failed;
-            }
-        }
-        
-        // Start WiFi scan with configurable timings
         esp_err_t err = start_background_scan(g_scan_min_channel_time, g_scan_max_channel_time);
         if (err != ESP_OK) {
-            if (err == ESP_ERR_INVALID_STATE) {
+            if (err == ESP_ERR_INVALID_STATE)
                 MY_LOG_INFO(TAG, "Scan already in progress. Please wait or use 'stop'.");
-            } else {
+            else
                 MY_LOG_INFO(TAG, "Failed to start scan: %s", esp_err_to_name(err));
-            }
-            if (details) goto watch_prepare_failed;
-            return 1;
+            goto prepare_failed;
         }
-        
-        // Wait for scan to complete (with timeout)
         int timeout_iterations = 0;
-        while (g_scan_in_progress && timeout_iterations < 200) { // 20 seconds max (200 * 100ms)
+        while (g_scan_in_progress && timeout_iterations < 200) {
             vTaskDelay(pdMS_TO_TICKS(100));
-            timeout_iterations++;
-            
-            // Check for stop request
+            ++timeout_iterations;
             if (operation_stop_requested) {
                 MY_LOG_INFO(TAG, "Scan cancelled by user.");
-                if (details) goto watch_prepare_failed;
-                return 1;
+                goto prepare_failed;
             }
         }
-        
         if (g_scan_in_progress) {
             MY_LOG_INFO(TAG, "Scan timed out. Try again later.");
-            esp_wifi_scan_stop(); // Force stop the scan
-            if (details) goto watch_prepare_failed;
-            return 1;
+            esp_wifi_scan_stop();
+            goto prepare_failed;
         }
-        
-        // Verify scan actually completed with results
         if (!g_scan_done || g_scan_count == 0) {
             MY_LOG_INFO(TAG, "No scan results available. Try 'scan_networks' first.");
-            if (details) goto watch_prepare_failed;
-            return 1;
+            goto prepare_failed;
         }
-        
         MY_LOG_INFO(TAG, "Found %d networks.", g_scan_count);
-        deauth_detector_selected_mode = false;
     }
 
-    if (details && detector_v2_context == NULL &&
-        !deauth_detector_v2_context_acquire()) {
-        MY_LOG_INFO(TAG, "Detector V2 PSRAM context allocation failed.");
-        goto watch_prepare_failed;
-    }
-    
-    if (defence) {
-        // Publish the immutable allowlist proof before any active armed marker.
-        for (size_t j = 0; j < requested_watch.count; ++j) {
-            const uint8_t *bssid = requested_watch.bssid[j];
-            char ssid[33] = "<Unknown>";
-            unsigned channel = 0;
-            for (size_t i = 0; i < detector_cache_count; ++i) {
-                if (memcmp(detector_cache[i].bssid, bssid, 6) == 0) {
-                    size_t n = 0;
-                    while (n < 32 && detector_cache[i].ssid[n]) ++n;
-                    csa_safe_ssid(ssid, (const uint8_t *)detector_cache[i].ssid, n);
-                    channel = detector_cache[i].channel;
-                    break;
-                }
-            }
-            MY_LOG_INFO(TAG,
-                        "[DETECTOR_WATCH] count=%u ap=%u/%u CH=%u BSSID=%02X:%02X:%02X:%02X:%02X:%02X SSID=%s",
-                        (unsigned)requested_watch.count, (unsigned)(j + 1),
-                        (unsigned)requested_watch.count, channel,
-                        bssid[0], bssid[1], bssid[2], bssid[3], bssid[4],
-                        bssid[5], ssid);
-        }
-        char busy_reason[48] = {0};
-        if (zig_recon_radio_busy(busy_reason, sizeof(busy_reason))) {
-            MY_LOG_INFO(TAG, "Defence radio busy: %s.", busy_reason);
-            goto watch_prepare_failed;
-        }
-        if (!ensure_wifi_mode()) {
-            MY_LOG_INFO(TAG, "Defence WiFi initialization failed.");
-            goto watch_prepare_failed;
-        }
-        /* The Deauth compatibility profile owns the sole radio lease and
-         * snapshots/restores the channel transactionally. Defence must not
-         * acquire a second owner or callback. */
-        detector_defence_lease_generation = 0U;
-        detector_defence_restore_valid = false;
-    }
-
-    // The watch cache was captured with the selected BSSIDs under the scan mutex.
     if (!watch_only) {
         deauth_detector_reset_events();
         portENTER_CRITICAL(&detector_event_lock);
@@ -24677,297 +21917,44 @@ static int cmd_deauth_detector_impl(int argc, char **argv, bool details) {
         }
         portEXIT_CRITICAL(&detector_event_lock);
     }
-    portENTER_CRITICAL(&detector_event_lock);
-    detector_details_mode = details;
-    detector_details_announced = !details;
-    detector_trace_requested = trace;
-    detector_trace_locked = false;
-    if (defence) detector_accepting = false;
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (defence) {
-        detector_v2_context_t *context = detector_v2_context;
-        deauth_scan_token = context == NULL ? NULL : &context->scan_token;
-        if (context == NULL ||
-            defence_target_count > DEAUTH_DEFENCE_RUNTIME_TARGETS) {
-            MY_LOG_INFO(TAG, "Defence target snapshot unavailable.");
-            goto watch_prepare_failed;
-        }
-        memcpy(context->defence_targets, defence_targets,
-               defence_target_count * sizeof(context->defence_targets[0]));
-        context->defence_target_count = defence_target_count;
-        deauth_defence_config_t config = {
-            .targets = context->defence_targets,
-            .target_count = defence_target_count,
-            .pmkid_decoy = cli.pmkid_decoy,
-            .generation = detector_generation,
-            .opaque = context,
-            .random = detector_defence_random_adapter,
-            .tune = detector_defence_tune_adapter,
-            .radio_enter = detector_defence_radio_enter_adapter,
-            .radio_leave = detector_defence_radio_leave_adapter,
-            .tx = detector_defence_tx_adapter,
-            .now = detector_defence_now_adapter,
-            .notify = detector_defence_notify_adapter,
-            .telemetry = detector_defence_telemetry_adapter,
-        };
-        if (!deauth_defence_runtime_start(&detector_defence_runtime, &config)) {
-            MY_LOG_INFO(TAG, "Defence worker initialization failed.");
-            bool restored = !detector_defence_restore_valid ||
-                esp_wifi_set_channel(detector_defence_restore_channel,
-                                     detector_defence_restore_secondary) == ESP_OK;
-            (void)deauth_detector_stop_defence_session(0U, restored);
-            goto watch_prepare_failed;
-        }
-    }
-    // Activate deauth_detector
     deauth_detector_active = true;
-
-    if (details) {
-        uint8_t profile_channels[WIFI_SHIELD_TARGET_MAX] = {0};
-        size_t profile_channel_count = 0U;
-        const int *source_channels = deauth_detector_selected_mode ?
-            deauth_detector_selected_channels : dual_band_channels;
-        int source_channel_count = deauth_detector_selected_mode ?
-            deauth_detector_selected_channels_count : dual_band_channels_count;
-        for (int i = 0; i < source_channel_count; ++i) {
-            int channel = source_channels[i];
-            if (channel <= 0 || channel > UINT8_MAX ||
-                profile_channel_count >= WIFI_SHIELD_TARGET_MAX)
-                continue;
-            profile_channels[profile_channel_count++] = (uint8_t)channel;
-        }
-        /* Selected-mode hopping remains exact, but Trace confirmation samples
-         * adjacent supported channels through the same fenced profile. Keep
-         * the released initial/selected order and append only fence admission. */
-        if (trace) {
-            for (int channel = 1; channel <= 14 &&
-                                  profile_channel_count <
-                                      WIFI_SHIELD_TARGET_MAX;
-                 ++channel) {
-                bool present = false;
-                for (size_t j = 0U; j < profile_channel_count; ++j)
-                    present = present ||
-                        profile_channels[j] == (uint8_t)channel;
-                if (!present)
-                    profile_channels[profile_channel_count++] =
-                        (uint8_t)channel;
-            }
-            for (int i = 0; i < dual_band_channels_count &&
-                            profile_channel_count < WIFI_SHIELD_TARGET_MAX;
-                 ++i) {
-                int channel = dual_band_channels[i];
-                if (channel <= 0 || channel > UINT8_MAX) continue;
-                bool present = false;
-                for (size_t j = 0U; j < profile_channel_count; ++j)
-                    present = present ||
-                        profile_channels[j] == (uint8_t)channel;
-                if (!present)
-                    profile_channels[profile_channel_count++] =
-                        (uint8_t)channel;
-            }
-        }
-        detector_v2_context_t *context = detector_v2_context;
-        wifi_shield_target_t *profile_targets = context == NULL ? NULL :
-            context->profile_targets;
-        size_t profile_target_count = 0U;
-        for (size_t i = 0U; i < requested_watch.count; ++i) {
-            if (profile_targets == NULL) break;
-            memcpy(profile_targets[i].bssid, requested_watch.bssid[i], 6U);
-            for (size_t j = 0U; j < detector_cache_count; ++j)
-                if (memcmp(detector_cache[j].bssid,
-                           requested_watch.bssid[i], 6U) == 0) {
-                    profile_targets[i].channel = detector_cache[j].channel;
-                    break;
-                }
-            ++profile_target_count;
-        }
-        wifi_security_session_config_t profile_config = {
-            .module = WIFI_SECURITY_MODULE_DEAUTH_V2,
-            .receive_policy = WIFI_SECURITY_RECEIVE_MGMT,
-            .borrowed_receive = deauth_detector_v2_borrowed_receive,
-            .worker_poll = deauth_detector_v2_worker_poll,
-            .context = context,
-            .consume = deauth_detector_v2_profile_consume,
-            .validate = deauth_detector_v2_profile_validate,
-            .wipe = deauth_detector_v2_profile_wipe,
-            .telemetry_context = context,
-            .uncertainty = deauth_detector_v2_profile_uncertainty,
-        };
-        deauth_detector_channel_index = 0;
-        deauth_detector_current_channel = profile_channels[0];
-        wifi_security_session_result_t profile_result =
-            wifi_shield_start_deauth_profile(
-                profile_target_count == 0U ? NULL : profile_targets,
-                profile_target_count, profile_channels,
-                profile_channel_count, &profile_config,
-                deauth_scan_token != NULL && deauth_scan_token->held ?
-                    deauth_scan_token : NULL);
-        if (profile_result != WIFI_SECURITY_SESSION_OK) {
-            if (defence && profile_result == WIFI_SECURITY_SESSION_BUSY)
-                MY_LOG_INFO(TAG,
-                            "Defence radio lease unavailable (code=%d).",
-                            (int)JANOS_RADIO_LEASE_BUSY);
-            else
-                MY_LOG_INFO(TAG, "Detector receiver setup failed: profile_%d",
-                            (int)profile_result);
-            bool profile_stopped =
-                deauth_detector_stop_v2_profile(5000U);
-            deauth_detector_active = false;
-            deauth_detector_close_events();
-            if (profile_stopped && context == detector_v2_context)
-                deauth_detector_v2_context_release(context);
-            if (defence)
-                (void)deauth_detector_stop_defence_session(
-                    detector_dropped_total, true);
-            return 1;
-        }
-        uint32_t runtime_generation = 0U;
-        if (context == NULL || context != detector_v2_context ||
-            !wifi_shield_deauth_profile_generation(&runtime_generation) ||
-            (context->runtime_generation != 0U &&
-             context->runtime_generation != runtime_generation)) {
-            (void)deauth_detector_stop_v2_profile(5000U);
-            deauth_detector_active = false;
-            deauth_detector_close_events();
-            return 1;
-        }
-        context->runtime_generation = runtime_generation;
-        deauth_detector_last_channel_hop = esp_timer_get_time() / 1000;
-        MY_LOG_INFO(TAG, "Detector channel coverage depends on current band/connection state; CSA RX is the received channel.");
-        goto detector_receiver_running;
+    wifi_promiscuous_filter_t mgmt_filter = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT};
+    esp_err_t setup = esp_wifi_set_promiscuous_filter(&mgmt_filter);
+    if (setup == ESP_OK) setup = esp_wifi_set_promiscuous_rx_cb(deauth_detector_promiscuous_callback);
+    if (setup == ESP_OK) setup = esp_wifi_set_promiscuous(true);
+    if (setup != ESP_OK) {
+        MY_LOG_INFO(TAG, "Detector receiver setup failed: %s", esp_err_to_name(setup));
+        goto receiver_failed;
     }
-    
-    // Configure reception only. The legacy startup scan above retains its existing behavior.
-    wifi_promiscuous_filter_t mgmt_filter = {
-        .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT
-    };
-    esp_err_t detector_setup = esp_wifi_set_promiscuous_filter(&mgmt_filter);
-    if (detector_setup == ESP_OK) detector_setup = esp_wifi_set_promiscuous_rx_cb(deauth_detector_promiscuous_callback);
-    if (detector_setup == ESP_OK) detector_setup = esp_wifi_set_promiscuous(true);
-    if (detector_setup != ESP_OK) {
-        MY_LOG_INFO(TAG, "Detector receiver setup failed: %s", esp_err_to_name(detector_setup));
-        deauth_detector_active = false;
-        deauth_detector_close_events();
-        esp_wifi_set_promiscuous(false);
-        esp_wifi_set_promiscuous_rx_cb(NULL);
-        if (defence) {
-            bool restored = !detector_defence_restore_valid ||
-                esp_wifi_set_channel(detector_defence_restore_channel,
-                                     detector_defence_restore_secondary) == ESP_OK;
-            (void)deauth_detector_stop_defence_session(detector_dropped,
-                                                       restored);
-        }
-        return 1;
-    }
-    
-    // Initialize channel hopping
     deauth_detector_channel_index = 0;
-    if (deauth_detector_selected_mode && deauth_detector_selected_channels_count > 0) {
-        deauth_detector_current_channel = deauth_detector_selected_channels[0];
-    } else {
-        deauth_detector_current_channel = dual_band_channels[0];
-    }
-    esp_err_t detector_tune = esp_wifi_set_channel(deauth_detector_current_channel, WIFI_SECOND_CHAN_NONE);
-    if (detector_tune != ESP_OK) {
-        MY_LOG_INFO(TAG, "Detector initial channel %d unavailable: %s", deauth_detector_current_channel, esp_err_to_name(detector_tune));
-        deauth_detector_active = false;
-        deauth_detector_close_events();
-        esp_wifi_set_promiscuous(false);
-        esp_wifi_set_promiscuous_rx_cb(NULL);
-        if (defence) {
-            bool restored = !detector_defence_restore_valid ||
-                esp_wifi_set_channel(detector_defence_restore_channel,
-                                     detector_defence_restore_secondary) == ESP_OK;
-            (void)deauth_detector_stop_defence_session(detector_dropped,
-                                                       restored);
-        }
-        return 1;
+    deauth_detector_current_channel = deauth_detector_selected_mode ?
+        deauth_detector_selected_channels[0] : dual_band_channels[0];
+    esp_err_t tuned = esp_wifi_set_channel(deauth_detector_current_channel,
+                                           WIFI_SECOND_CHAN_NONE);
+    if (tuned != ESP_OK) {
+        MY_LOG_INFO(TAG, "Detector initial channel %d unavailable: %s",
+                    deauth_detector_current_channel, esp_err_to_name(tuned));
+        goto receiver_failed;
     }
     deauth_detector_last_channel_hop = esp_timer_get_time() / 1000;
     MY_LOG_INFO(TAG, "Detector channel coverage depends on current band/connection state; CSA RX is the received channel.");
-    
-    // Create channel hopping task (stack must be in internal RAM on ESP32-C5)
-    BaseType_t task_created = xTaskCreate(
-        deauth_detector_task,
-        "deauth_det",
-        4096,
-        NULL,
-        defence ? 8 : 5,
-        &deauth_detector_task_handle
-    );
-    
-    if (task_created != pdPASS) {
+    BaseType_t created = xTaskCreate(deauth_detector_task, "deauth_det", 4096,
+                                      NULL, 5, &deauth_detector_task_handle);
+    if (created != pdPASS) {
         MY_LOG_INFO(TAG, "Failed to create Deauth Detector channel hopping task");
-        deauth_detector_active = false;
-        deauth_detector_close_events();
-        esp_wifi_set_promiscuous(false);
-        esp_wifi_set_promiscuous_rx_cb(NULL);
-        if (defence) {
-            bool restored = !detector_defence_restore_valid ||
-                esp_wifi_set_channel(detector_defence_restore_channel,
-                                     detector_defence_restore_secondary) == ESP_OK;
-            (void)deauth_detector_stop_defence_session(detector_dropped,
-                                                       restored);
-        }
-        return 1;
+        goto receiver_failed;
     }
-detector_receiver_running:
-    if (defence) {
-        uint32_t defence_generation = 0U;
-        bool ready = details &&
-            wifi_shield_deauth_profile_generation(&defence_generation) &&
-            detector_v2_context != NULL &&
-            detector_v2_context->runtime_generation ==
-                defence_generation;
-        uint32_t armed_generation = 0U;
-        if (ready) {
-            portENTER_CRITICAL(&detector_event_lock);
-            detector_accepting = false;
-            ++detector_generation;
-            detector_event_head = detector_event_count = 0U;
-            pmkid_probe_reset(&detector_pmkid_probe);
-            armed_generation = detector_generation;
-            portEXIT_CRITICAL(&detector_event_lock);
-            ready = deauth_defence_runtime_arm(
-                &detector_defence_runtime, armed_generation);
-        }
-        if (!ready) {
-            MY_LOG_INFO(TAG,
-                        "Defence radio lease/worker could not enter armed state.");
-            deauth_detector_active = false;
-            deauth_detector_close_events();
-            deauth_defence_runtime_request_stop(&detector_defence_runtime);
-            bool profile_stopped = deauth_detector_stop_v2_profile(5000U);
-            bool defence_stopped = deauth_detector_stop_defence_session(
-                detector_dropped_total, profile_stopped);
-            if (!profile_stopped || !defence_stopped)
-                MY_LOG_INFO(
-                    TAG,
-                    "[DETECTOR_DEFENCE] startup_cleanup_pending reason=worker_not_quiescent");
-            return 1;
-        }
-        portENTER_CRITICAL(&detector_event_lock);
-        detector_defence_requested = true;
-        detector_accepting = true;
-        portEXIT_CRITICAL(&detector_event_lock);
-        if (cli.pmkid_decoy) {
-            MY_LOG_INFO(TAG,
-                        "[DETECTOR_DEFENCE] warning=pmkid_decoy_experimental legitimate_client_join_may_match");
-        }
-    }
-    
-    if (deauth_detector_selected_mode) {
-        MY_LOG_INFO(TAG, "Deauth Detector started - monitoring selected channels for deauth frames...");
-    } else {
-        MY_LOG_INFO(TAG, "Deauth Detector started - scanning all channels for deauth frames...");
-    }
+    MY_LOG_INFO(TAG, "Deauth Detector started - %s",
+                deauth_detector_selected_mode ?
+                "monitoring selected channels for deauth frames..." :
+                "scanning all channels for deauth frames...");
     MY_LOG_INFO(TAG, "[DETECTOR_INFO] CSA/ECSA announcements enabled.");
-    if (watch_only && !defence) {
+    if (watch_only) {
         for (size_t j = 0; j < requested_watch.count; ++j) {
             const uint8_t *bssid = requested_watch.bssid[j];
             char ssid[33] = "<Unknown>";
             unsigned channel = 0;
-            for (size_t i = 0; i < detector_cache_count; ++i) {
+            for (size_t i = 0; i < detector_cache_count; ++i)
                 if (memcmp(detector_cache[i].bssid, bssid, 6) == 0) {
                     size_t n = 0;
                     while (n < 32 && detector_cache[i].ssid[n]) ++n;
@@ -24975,7 +21962,6 @@ detector_receiver_running:
                     channel = detector_cache[i].channel;
                     break;
                 }
-            }
             char line[160];
             snprintf(line, sizeof(line),
                      "[DETECTOR_WATCH] count=%u ap=%u/%u CH=%u BSSID=%02X:%02X:%02X:%02X:%02X:%02X SSID=%s",
@@ -24985,38 +21971,22 @@ detector_receiver_running:
             MY_LOG_INFO(TAG, "%s", line);
         }
     }
-    if (details) {
-        MY_LOG_INFO(TAG, "Output: [DEAUTH_V2] CH: <ch> | BSSID: <bssid> | TX: <tx> | DA: <da> | RSSI: <rssi> | REASON: <reason> | SSID: <ssid>");
-        MY_LOG_INFO(TAG, "Forensics: [DEAUTH_FORENSIC/1] is enabled by default for deauth and disassoc frames.");
-    } else {
-        MY_LOG_INFO(TAG, "Output: [DEAUTH] CH: <ch> | AP: <name> (<bssid>) | RSSI: <rssi>");
-    }
+    MY_LOG_INFO(TAG, "Output: [DEAUTH] CH: <ch> | AP: <name> (<bssid>) | RSSI: <rssi>");
     MY_LOG_INFO(TAG, "Use 'stop' to stop.");
-    if (details) {
-        MY_LOG_INFO(TAG, "[DETECTOR_INFO] format=deauth_v2");
-        if (trace) MY_LOG_INFO(TAG, "[DETECTOR_TRACE] armed");
-        portENTER_CRITICAL(&detector_event_lock);
-        detector_details_announced = true;
-        portEXIT_CRITICAL(&detector_event_lock);
-    }
-    
     return 0;
 
-watch_prepare_failed: ;
-    bool prepare_retained = deauth_scan_token != NULL &&
-        deauth_scan_token->held &&
-        !wifi_shield_abort_deauth_scan(deauth_scan_token, 5000U);
+receiver_failed:
+    deauth_detector_active = false;
+    deauth_detector_close_events();
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_promiscuous_rx_cb(NULL);
+    return 1;
+prepare_failed:
     if (watch_scan_locked) xSemaphoreGive(g_scan_results_mutex);
     deauth_detector_close_events();
-    if (details && detector_v2_context != NULL && !prepare_retained)
-        deauth_detector_v2_context_release(detector_v2_context);
     deauth_detector_selected_mode = false;
     deauth_detector_selected_channels_count = 0;
     return 1;
-}
-
-static int cmd_deauth_detector(int argc, char **argv) {
-    return cmd_deauth_detector_impl(argc, argv, false);
 }
 
 typedef struct {
@@ -26524,9 +23494,7 @@ static void led_status_render_task(void *argument)
             [LED_STATUS_MONITOR] = sniffer_active || packet_monitor_active ||
                                    ap_locator_active || channel_view_active ||
                                    deauth_detector_active || antisurv_active ||
-                                   atomic_load_explicit(
-                                       &wifi_shield_presentation_monitor,
-                                       memory_order_acquire),
+                                   defense_busy(),
             [LED_STATUS_CAPTURE] = handshake_attack_active || pcap_capture_active ||
                                    capture_gateway_is_active() || wardrive_active ||
                                    wardrive_promisc_active || gps_raw_active,
@@ -26733,19 +23701,7 @@ static int janos_console_cmd_dispatch(void *context, int argc, char **argv)
      * handlers, including stop/join and channel diagnostics, run unlocked. */
     xSemaphoreTakeRecursive(janos_command_mutex, portMAX_DELAY);
     bool wps_command = janos_wps_command_family_name(cmd_context->command);
-    bool defence_command =
-        strcmp(cmd_context->command, "deauth_detector_v2") == 0;
-    if (defence_command) {
-        defence_command = false;
-        for (int i = 1; i < argc; ++i) {
-            if (argv[i] && strcmp(argv[i], "defence") == 0) {
-                defence_command = true;
-                break;
-            }
-        }
-    }
-    const char *admission_subcommand = defence_command ? "defence" :
-        (argc > 1 ? argv[1] : NULL);
+    const char *admission_subcommand = argc > 1 ? argv[1] : NULL;
     if (strcmp(cmd_context->command, "router_audit") == 0 && argc > 1) {
         if (strcmp(argv[1], "status") == 0) {
             admission_subcommand = "status";
@@ -33602,12 +30558,6 @@ static bool init_feature_psram_storage(void)
         {.destination = &security_platform.worker_stack,
          .size = SECURITY_WORKER_STACK_DEPTH * sizeof(*security_platform.worker_stack),
          .alignment = portBYTE_ALIGNMENT},
-        {.destination = &wps_guard_output_queue_buffer,
-         .size = WPS_GUARD_OUTPUT_QUEUE_DEPTH * sizeof(wps_guard_output_record_t),
-         .alignment = portBYTE_ALIGNMENT},
-        {.destination = &wps_guard_output_task_stack,
-         .size = WPS_GUARD_OUTPUT_TASK_STACK_DEPTH * sizeof(*wps_guard_output_task_stack),
-         .alignment = portBYTE_ALIGNMENT},
         {.destination = &defense_output_queue_buffer,
          .size = DEFENSE_OUTPUT_QUEUE_DEPTH * sizeof(defense_output_record_t),
          .alignment = portBYTE_ALIGNMENT},
@@ -33617,31 +30567,10 @@ static bool init_feature_psram_storage(void)
         {.destination = &defense_core_storage,
          .size = sizeof(*defense_core_storage),
          .alignment = portBYTE_ALIGNMENT},
-        {.destination = &sae_guard_output_queue_buffer,
-         .size = SAE_GUARD_OUTPUT_QUEUE_DEPTH * sizeof(sae_guard_output_record_t),
-         .alignment = portBYTE_ALIGNMENT},
-        {.destination = &sae_guard_output_task_stack,
-         .size = SAE_GUARD_OUTPUT_TASK_STACK_DEPTH * sizeof(*sae_guard_output_task_stack),
-         .alignment = portBYTE_ALIGNMENT},
-        {.destination = &wifi_trust_output_queue_buffer,
-         .size = WIFI_TRUST_OUTPUT_QUEUE_DEPTH * sizeof(wifi_trust_output_record_t),
-         .alignment = portBYTE_ALIGNMENT},
-        {.destination = &wifi_trust_output_task_stack,
-         .size = WIFI_TRUST_OUTPUT_TASK_STACK_DEPTH * sizeof(*wifi_trust_output_task_stack),
-         .alignment = portBYTE_ALIGNMENT},
-        {.destination = &wifi_trust_control_queue_buffer,
-         .size = WIFI_TRUST_CONTROL_QUEUE_DEPTH * sizeof(wifi_trust_control_message_t),
-         .alignment = portBYTE_ALIGNMENT},
-        {.destination = &wifi_trust_control_task_stack,
-         .size = WIFI_TRUST_CONTROL_TASK_STACK_DEPTH * sizeof(*wifi_trust_control_task_stack),
-         .alignment = portBYTE_ALIGNMENT},
         {.destination = &router_audit_scratch,
          .size = ROUTER_AUDIT_SCRATCH_MIN, .alignment = portBYTE_ALIGNMENT},
         {.destination = &router_audit_command_workspace,
          .size = ROUTER_AUDIT_COMMAND_WORKSPACE_MIN,
-         .alignment = portBYTE_ALIGNMENT},
-        {.destination = &wifi_shield_retained_storage,
-         .size = wifi_shield_retained_size(),
          .alignment = portBYTE_ALIGNMENT},
     };
     return janos_psram_allocate_all(
@@ -33682,40 +30611,6 @@ void app_main(void) {
 #endif
     g_scan_results_mutex = xSemaphoreCreateMutexStatic(&g_scan_results_mutex_storage);
     assert(g_scan_results_mutex != NULL);
-    wifi_shield_output_mutex =
-        xSemaphoreCreateMutexStatic(&wifi_shield_output_mutex_storage);
-    assert(wifi_shield_output_mutex != NULL);
-    wifi_shield_state_mutex =
-        xSemaphoreCreateMutexStatic(&wifi_shield_state_mutex_storage);
-    assert(wifi_shield_state_mutex != NULL);
-    wifi_shield_radio_mutex =
-        xSemaphoreCreateMutexStatic(&wifi_shield_radio_mutex_storage);
-    assert(wifi_shield_radio_mutex != NULL);
-    wifi_shield_profile_mutex =
-        xSemaphoreCreateMutexStatic(&wifi_shield_profile_mutex_storage);
-    assert(wifi_shield_profile_mutex != NULL);
-    wifi_shield_output_done =
-        xSemaphoreCreateBinaryStatic(&wifi_shield_output_done_storage);
-    assert(wifi_shield_output_done != NULL);
-    const wifi_shield_output_platform_hooks_t shield_output_platform_hooks = {
-        .lock = wifi_shield_output_enter,
-        .unlock = wifi_shield_output_leave,
-        .monotonic_us = wifi_shield_monotonic_us,
-    };
-    assert(wifi_shield_output_platform_init(
-        &wifi_shield_output_platform, &shield_output_platform_hooks));
-    wps_guard_output_mutex =
-        xSemaphoreCreateMutexStatic(&wps_guard_output_mutex_storage);
-    assert(wps_guard_output_mutex != NULL);
-    wps_guard_output_queue = xQueueCreateStatic(
-        WPS_GUARD_OUTPUT_QUEUE_DEPTH, sizeof(wps_guard_output_record_t),
-        wps_guard_output_queue_buffer, &wps_guard_output_queue_storage);
-    assert(wps_guard_output_queue != NULL);
-    wps_guard_output_task_handle = xTaskCreateStatic(wps_guard_output_publisher,
-        "wps_guard_out",
-        WPS_GUARD_OUTPUT_TASK_STACK_DEPTH,
-        NULL, 4, wps_guard_output_task_stack, &wps_guard_output_task_storage);
-    assert(wps_guard_output_task_handle != NULL);
     defense_output_mutex =
         xSemaphoreCreateMutexStatic(&defense_output_mutex_storage);
     assert(defense_output_mutex != NULL);
@@ -33728,50 +30623,6 @@ void app_main(void) {
         DEFENSE_OUTPUT_TASK_STACK_DEPTH,
         NULL, 4, defense_output_task_stack, &defense_output_task_storage);
     assert(defense_output_task_handle != NULL);
-    sae_guard_output_mutex =
-        xSemaphoreCreateMutexStatic(&sae_guard_output_mutex_storage);
-    assert(sae_guard_output_mutex != NULL);
-    sae_guard_output_queue = xQueueCreateStatic(
-        SAE_GUARD_OUTPUT_QUEUE_DEPTH, sizeof(sae_guard_output_record_t),
-        sae_guard_output_queue_buffer, &sae_guard_output_queue_storage);
-    assert(sae_guard_output_queue != NULL);
-    sae_guard_output_task_handle = xTaskCreateStatic(sae_guard_output_publisher,
-        "sae_guard_out",
-        SAE_GUARD_OUTPUT_TASK_STACK_DEPTH,
-        NULL, 4, sae_guard_output_task_stack, &sae_guard_output_task_storage);
-    assert(sae_guard_output_task_handle != NULL);
-    wifi_trust_output_mutex =
-        xSemaphoreCreateMutexStatic(&wifi_trust_output_mutex_storage);
-    assert(wifi_trust_output_mutex != NULL);
-    wifi_trust_storage_mutex =
-        xSemaphoreCreateMutexStatic(&wifi_trust_storage_mutex_storage);
-    assert(wifi_trust_storage_mutex != NULL);
-    wifi_trust_output_queue = xQueueCreateStatic(
-        WIFI_TRUST_OUTPUT_QUEUE_DEPTH, sizeof(wifi_trust_output_record_t),
-        wifi_trust_output_queue_buffer, &wifi_trust_output_queue_storage);
-    assert(wifi_trust_output_queue != NULL);
-    wifi_trust_output_task_handle = xTaskCreateStatic(wifi_trust_output_publisher,
-        "wifi_trust_out",
-        WIFI_TRUST_OUTPUT_TASK_STACK_DEPTH,
-        NULL, 4, wifi_trust_output_task_stack, &wifi_trust_output_task_storage);
-    assert(wifi_trust_output_task_handle != NULL);
-    wifi_trust_control_queue = xQueueCreateStatic(
-        WIFI_TRUST_CONTROL_QUEUE_DEPTH, sizeof(wifi_trust_control_message_t),
-        wifi_trust_control_queue_buffer, &wifi_trust_control_queue_storage);
-    assert(wifi_trust_control_queue != NULL);
-    wifi_trust_deadline_operation_mutex = xSemaphoreCreateMutexStatic(
-        &wifi_trust_deadline_operation_mutex_storage);
-    assert(wifi_trust_deadline_operation_mutex != NULL);
-    wifi_trust_deadline_state_init(&wifi_trust_deadline_state);
-    wifi_trust_control_task_handle = xTaskCreateStatic(wifi_trust_control_task,
-        "wifi_trust_ctl",
-        WIFI_TRUST_CONTROL_TASK_STACK_DEPTH,
-        NULL, 4, wifi_trust_control_task_stack, &wifi_trust_control_task_storage);
-    assert(wifi_trust_control_task_handle != NULL);
-    ESP_ERROR_CHECK(esp_timer_create(&wifi_trust_deadline_timer_args,
-                                     &wifi_trust_deadline_timer));
-    esp_fill_random(wifi_trust_boot_id, sizeof(wifi_trust_boot_id));
-    
     // Suppress WiFi internal WARNING logs (phy rate, etc.) - show only errors
     esp_log_level_set("wifi", ESP_LOG_ERROR);
     
@@ -33921,17 +30772,6 @@ void app_main(void) {
     assert(sta_mac_state_mutex != NULL);
     janos_radio_lease_init(&janos_radio_lease);
     ESP_ERROR_CHECK(wifi_security_platform_init() ? ESP_OK : ESP_FAIL);
-    ESP_ERROR_CHECK(wifi_shield_init(&wifi_shield_runtime_hooks,
-                                     &wifi_shield_output_hooks,
-                                     wifi_shield_retained_storage,
-                                     wifi_shield_retained_size()) ?
-                    ESP_OK : ESP_FAIL);
-    ESP_ERROR_CHECK(wps_guard_init(&wps_guard_runtime_hooks, &wps_guard_output_hooks) ?
-                    ESP_OK : ESP_FAIL);
-    ESP_ERROR_CHECK(sae_guard_init(&sae_guard_runtime_hooks, &sae_guard_output_hooks) ?
-                    ESP_OK : ESP_FAIL);
-    ESP_ERROR_CHECK(wifi_trust_init(&wifi_trust_runtime_hooks, &wifi_trust_storage_hooks, &wifi_trust_output_hooks) ?
-                    ESP_OK : ESP_FAIL);
     ESP_ERROR_CHECK(defense_init(&defense_runtime_hooks, &defense_output_hooks,
                                  defense_core_storage) ?
                     ESP_OK : ESP_FAIL);
@@ -33975,8 +30815,6 @@ void app_main(void) {
     };
     fs_command_init(&fs_hooks);
     led_status_start_renderer();
-    if (!wifi_shield_presentation_start())
-        ESP_LOGW(TAG, "Wi-Fi Shield presentation disabled");
     attack_handshake_set_saved_hook(led_status_handshake_saved);
     esp_console_register_help_command();
     register_commands();
@@ -36139,16 +32977,8 @@ static void sniffer_dog_promiscuous_callback(void *buf, wifi_promiscuous_pkt_typ
 // === DEAUTH DETECTOR FUNCTIONS ===
 
 static bool detector_ssid_lookup_locked(const uint8_t bssid[6], char ssid[33]) {
-    for (size_t i = 0; i < detector_resolved_ssid_count; ++i) {
-        if (!memcmp(detector_resolved_ssids[i].bssid, bssid, 6) &&
-            detector_resolved_ssids[i].ssid[0]) {
-            memcpy(ssid, detector_resolved_ssids[i].ssid, 33);
-            return true;
-        }
-    }
     for (size_t i = 0; i < detector_cache_count; ++i) {
-        if (!memcmp(detector_cache[i].bssid, bssid, 6) &&
-            detector_cache[i].ssid[0]) {
+        if (!memcmp(detector_cache[i].bssid, bssid, 6) && detector_cache[i].ssid[0]) {
             memcpy(ssid, detector_cache[i].ssid, 33);
             return true;
         }
@@ -36157,392 +32987,11 @@ static bool detector_ssid_lookup_locked(const uint8_t bssid[6], char ssid[33]) {
     return false;
 }
 
-static void detector_ssid_store_locked(const uint8_t bssid[6], int channel,
-                                       const uint8_t *ssid, size_t ssid_length) {
-    if (!ssid || !ssid_length) return;
-    if (ssid_length > 32) ssid_length = 32;
-    size_t slot = detector_resolved_ssid_count;
-    for (size_t i = 0; i < detector_resolved_ssid_count; ++i) {
-        if (!memcmp(detector_resolved_ssids[i].bssid, bssid, 6)) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == detector_resolved_ssid_count) {
-        if (detector_resolved_ssid_count < DETECTOR_RESOLVED_SSID_CAPACITY) {
-            ++detector_resolved_ssid_count;
-        } else {
-            slot = detector_resolved_ssid_replace;
-            detector_resolved_ssid_replace =
-                (detector_resolved_ssid_replace + 1) % DETECTOR_RESOLVED_SSID_CAPACITY;
-        }
-    }
-    detector_cache_entry_t *entry = &detector_resolved_ssids[slot];
-    memcpy(entry->bssid, bssid, 6);
-    memset(entry->ssid, 0, sizeof(entry->ssid));
-    memcpy(entry->ssid, ssid, ssid_length);
-    entry->channel = channel > 0 && channel <= UINT8_MAX ? (uint8_t)channel : 0;
-}
-
-static bool detector_ssid_parse_management(const uint8_t *frame, size_t length,
-                                           const uint8_t **ssid,
-                                           size_t *ssid_length) {
-    if (!frame || !ssid || !ssid_length || length < 36) return false;
-    uint8_t subtype = frame[0] & 0xfcU;
-    if (subtype != 0x80U && subtype != 0x50U) return false;
-    size_t offset = 36;
-    while (offset + 2 <= length) {
-        uint8_t id = frame[offset];
-        size_t field_length = frame[offset + 1];
-        offset += 2;
-        if (field_length > length - offset) return false;
-        if (id == 0) {
-            if (!field_length || field_length > 32) return false;
-            *ssid = frame + offset;
-            *ssid_length = field_length;
-            return true;
-        }
-        offset += field_length;
-    }
-    return false;
-}
-
-static void detector_ssid_resolver_observe(const uint8_t *frame, size_t length,
-                                           int channel, uint32_t generation) {
-    const uint8_t *ssid = NULL;
-    size_t ssid_length = 0;
-    if (!detector_ssid_parse_management(frame, length, &ssid, &ssid_length)) return;
-    portENTER_CRITICAL(&detector_event_lock);
-    if (detector_accepting && deauth_detector_active && detector_trace_requested &&
-        detector_trace_locked && !detector_defence_requested &&
-        detector_generation == generation && detector_ssid_resolver.pending &&
-        detector_ssid_resolver.generation == generation &&
-        detector_ssid_resolver.channel == channel &&
-        !memcmp(detector_ssid_resolver.bssid, frame + 16, 6)) {
-        detector_ssid_store_locked(frame + 16, channel, ssid, ssid_length);
-        detector_ssid_resolver.pending = false;
-    }
-    portEXIT_CRITICAL(&detector_event_lock);
-}
-
-static void detector_ssid_resolver_arm_locked(int64_t now_ms, int channel) {
-    char known_ssid[33];
-    memset(&detector_ssid_resolver, 0, sizeof(detector_ssid_resolver));
-    if (detector_defence_requested ||
-        detector_ssid_lookup_locked(detector_trace_bssid, known_ssid)) return;
-    detector_ssid_resolver.pending = true;
-    memcpy(detector_ssid_resolver.bssid, detector_trace_bssid, 6);
-    detector_ssid_resolver.channel = (uint8_t)channel;
-    detector_ssid_resolver.generation = detector_generation;
-    detector_ssid_resolver.deadline_ms = now_ms + DETECTOR_SSID_PASSIVE_WAIT_MS;
-}
-
-static void detector_ssid_resolver_poll(void) {
-    uint8_t bssid[6];
-    int channel = 0;
-    uint32_t generation = 0;
-    int64_t now_ms = esp_timer_get_time() / 1000;
-    portENTER_CRITICAL(&detector_event_lock);
-    if (detector_accepting && deauth_detector_active && detector_trace_requested &&
-        detector_trace_locked && !detector_defence_requested &&
-        detector_ssid_resolver.pending &&
-        now_ms >= detector_ssid_resolver.deadline_ms) {
-        memcpy(bssid, detector_ssid_resolver.bssid, sizeof(bssid));
-        channel = detector_ssid_resolver.channel;
-        generation = detector_ssid_resolver.generation;
-        detector_ssid_resolver.pending = false;
-        if (detector_targeted_scan_events_pending != UINT8_MAX)
-            ++detector_targeted_scan_events_pending;
-    }
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (!channel) return;
-
-    wifi_scan_config_t scan = {
-        .ssid = NULL,
-        .bssid = bssid,
-        .channel = (uint8_t)channel,
-        .show_hidden = true,
-        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
-        .scan_time.active.min = DETECTOR_SSID_ACTIVE_MIN_MS,
-        .scan_time.active.max = DETECTOR_SSID_ACTIVE_MAX_MS,
-        .home_chan_dwell_time = 0,
-    };
-    wifi_shield_deauth_radio_token_t scan_token = {0};
-    if (!wifi_shield_deauth_profile_radio_enter((uint8_t)channel,
-                                                 &scan_token)) {
-        portENTER_CRITICAL(&detector_event_lock);
-        if (detector_targeted_scan_events_pending)
-            --detector_targeted_scan_events_pending;
-        portEXIT_CRITICAL(&detector_event_lock);
-        return;
-    }
-    esp_err_t started = esp_wifi_scan_start(&scan, true);
-    wifi_ap_record_t record = {0};
-    uint16_t count = 1;
-    bool complete = started == ESP_OK &&
-        esp_wifi_scan_get_ap_records(&count, &record) == ESP_OK;
-    bool fence_current = wifi_shield_deauth_profile_radio_leave(&scan_token);
-    if (started != ESP_OK) {
-        portENTER_CRITICAL(&detector_event_lock);
-        if (detector_targeted_scan_events_pending)
-            --detector_targeted_scan_events_pending;
-        portEXIT_CRITICAL(&detector_event_lock);
-        return;
-    }
-    if (!fence_current || !complete || count != 1 ||
-        memcmp(record.bssid, bssid, 6) || record.primary != channel ||
-        !record.ssid[0]) return;
-    size_t ssid_length = 0;
-    while (ssid_length < 32 && record.ssid[ssid_length]) ++ssid_length;
-    if (!ssid_length) return;
-
-    portENTER_CRITICAL(&detector_event_lock);
-    if (detector_accepting && deauth_detector_active && detector_trace_requested &&
-        detector_trace_locked && !detector_defence_requested &&
-        detector_generation == generation &&
-        detector_trace_locked_channel == channel &&
-        !memcmp(detector_trace_bssid, bssid, 6)) {
-        detector_ssid_store_locked(bssid, channel, record.ssid, ssid_length);
-    }
-    portEXIT_CRITICAL(&detector_event_lock);
-}
-
-static void detector_trace_reset_locked(void) {
-    memset(&detector_ssid_resolver, 0, sizeof(detector_ssid_resolver));
-    detector_trace_confirming = false;
-    memset(detector_trace_bssid, 0, sizeof(detector_trace_bssid));
-    memset(detector_trace_candidates, 0,
-           DETECTOR_TRACE_MAX_CANDIDATES * sizeof(*detector_trace_candidates));
-    detector_trace_candidate_count = 0;
-    detector_trace_hop_index = 0;
-    detector_trace_first_channel = 0;
-    detector_trace_cached_channel = 0;
-    detector_trace_locked_channel = 0;
-    detector_trace_deadline_ms = 0;
-    detector_trace_last_activity_ms = -1;
-}
-
-static void detector_trace_add_candidate_locked(int channel) {
-    if (channel <= 0 || detector_trace_candidate_count >= DETECTOR_TRACE_MAX_CANDIDATES) return;
-    for (size_t i = 0; i < detector_trace_candidate_count; ++i) {
-        if (detector_trace_candidates[i].channel == channel) return;
-    }
-    detector_trace_candidates[detector_trace_candidate_count++].channel = channel;
-}
-
-static void detector_trace_build_candidates_locked(int first_channel) {
-    detector_trace_candidate_count = 0;
-    if (first_channel >= 1 && first_channel <= 14) {
-        int first = first_channel > 2 ? first_channel - 2 : 1;
-        int last = first_channel < 13 ? first_channel + 2 : 14;
-        for (int channel = first; channel <= last; ++channel) {
-            detector_trace_add_candidate_locked(channel);
-        }
-    } else {
-        for (int i = 0; i < dual_band_channels_count; ++i) {
-            if (dual_band_channels[i] != first_channel) continue;
-            if (i > 0 && dual_band_channels[i - 1] > 14) {
-                detector_trace_add_candidate_locked(dual_band_channels[i - 1]);
-            }
-            detector_trace_add_candidate_locked(first_channel);
-            if (i + 1 < dual_band_channels_count && dual_band_channels[i + 1] > 14) {
-                detector_trace_add_candidate_locked(dual_band_channels[i + 1]);
-            }
-            break;
-        }
-        if (!detector_trace_candidate_count) detector_trace_add_candidate_locked(first_channel);
-    }
-    detector_trace_hop_index = 0;
-    for (size_t i = 0; i < detector_trace_candidate_count; ++i) {
-        if (detector_trace_candidates[i].channel == first_channel) {
-            detector_trace_hop_index = (i + 1) % detector_trace_candidate_count;
-            break;
-        }
-    }
-}
-
-static void detector_trace_record_locked(int channel, int8_t rssi) {
-    for (size_t i = 0; i < detector_trace_candidate_count; ++i) {
-        detector_trace_candidate_t *candidate = &detector_trace_candidates[i];
-        if (candidate->channel != channel) continue;
-        if (candidate->count != UINT16_MAX) {
-            ++candidate->count;
-            candidate->rssi_total += rssi;
-        }
-        return;
-    }
-}
-
-static bool detector_trace_observe_locked(const detector_event_t *event, int64_t now_ms) {
-    if (!detector_trace_confirming) {
-        detector_trace_reset_locked();
-        detector_trace_confirming = true;
-        memcpy(detector_trace_bssid, event->observation.bssid, sizeof(detector_trace_bssid));
-        detector_trace_first_channel = event->legacy_channel;
-        detector_trace_deadline_ms = now_ms + DETECTOR_TRACE_CONFIRM_MS;
-        detector_trace_build_candidates_locked(event->legacy_channel);
-        for (size_t i = 0; i < detector_cache_count; ++i) {
-            if (!memcmp(detector_cache[i].bssid, detector_trace_bssid, 6)) {
-                detector_trace_cached_channel = detector_cache[i].channel;
-                break;
-            }
-        }
-        if (detector_defence_requested && detector_trace_cached_channel > 0) {
-            detector_trace_candidate_count = 0;
-            detector_trace_add_candidate_locked(detector_trace_cached_channel);
-            detector_trace_hop_index = 0;
-            detector_trace_record_locked(detector_trace_cached_channel,
-                                         event->observation.rssi);
-        } else {
-            detector_trace_record_locked(event->legacy_channel,
-                                         event->observation.rssi);
-        }
-        detector_trace_last_activity_ms = now_ms;
-        return true;
-    }
-    if (!memcmp(event->observation.bssid, detector_trace_bssid, 6)) {
-        detector_trace_record_locked(event->legacy_channel, event->observation.rssi);
-        detector_trace_last_activity_ms = now_ms;
-    }
-    return false;
-}
-
-static int detector_trace_choose_channel_locked(void) {
-    size_t best = SIZE_MAX;
-    for (size_t i = 0; i < detector_trace_candidate_count; ++i) {
-        const detector_trace_candidate_t *candidate = &detector_trace_candidates[i];
-        if (!candidate->count) continue;
-        if (best == SIZE_MAX) {
-            best = i;
-            continue;
-        }
-        const detector_trace_candidate_t *current = &detector_trace_candidates[best];
-        if (candidate->count > current->count ||
-            (candidate->count == current->count && candidate->rssi_total > current->rssi_total) ||
-            (candidate->count == current->count && candidate->rssi_total == current->rssi_total &&
-             candidate->channel == detector_trace_cached_channel &&
-             current->channel != detector_trace_cached_channel) ||
-            (candidate->count == current->count && candidate->rssi_total == current->rssi_total &&
-             candidate->channel != detector_trace_cached_channel &&
-             current->channel != detector_trace_cached_channel &&
-             candidate->channel == detector_trace_first_channel)) {
-            best = i;
-        }
-    }
-    return best == SIZE_MAX ? 0 : detector_trace_candidates[best].channel;
-}
-
-static int detector_trace_hop_delay_locked(void) {
-    int delay_ms = sniffer_channel_hop_delay_ms;
-    if (detector_trace_confirming && detector_trace_candidate_count > 1) {
-        int confirmation_delay_ms =
-            DETECTOR_TRACE_CONFIRM_MS / (int)detector_trace_candidate_count;
-        if (confirmation_delay_ms < 50) confirmation_delay_ms = 50;
-        if (confirmation_delay_ms < delay_ms) delay_ms = confirmation_delay_ms;
-    }
-    return delay_ms;
-}
-
-static void detector_trace_finish_if_due(void) {
-    int64_t now_ms = esp_timer_get_time() / 1000;
-    int channel = 0;
-    uint32_t generation = 0;
-    portENTER_CRITICAL(&detector_event_lock);
-    if (detector_accepting && deauth_detector_active && detector_trace_requested &&
-        !detector_trace_locked && detector_trace_confirming &&
-        now_ms >= detector_trace_deadline_ms) {
-        channel = detector_trace_choose_channel_locked();
-        generation = detector_generation;
-        detector_trace_confirming = false;
-    }
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (!channel) return;
-
-    esp_err_t tune = detector_details_mode ?
-        (wifi_shield_deauth_profile_retune((uint8_t)channel) ? ESP_OK :
-                                                               ESP_ERR_INVALID_STATE) :
-        esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
-    bool locked = false;
-    bool report_failure = false;
-    bool abort_defence_confirmation = false;
-    portENTER_CRITICAL(&detector_event_lock);
-    if (detector_accepting && deauth_detector_active &&
-        detector_generation == generation && detector_trace_requested &&
-        !detector_trace_locked) {
-        if (tune == ESP_OK) {
-            detector_trace_locked = true;
-            detector_trace_locked_channel = channel;
-            deauth_detector_current_channel = channel;
-            detector_ssid_resolver_arm_locked(now_ms, channel);
-            locked = true;
-        } else if (now_ms - detector_trace_last_failure_ms >= 2000) {
-            detector_trace_last_failure_ms = now_ms;
-            report_failure = true;
-        }
-        if (tune != ESP_OK && detector_defence_requested) {
-            abort_defence_confirmation = true;
-        }
-    }
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (locked) {
-        (void)deauth_defence_runtime_confirm(
-            &detector_defence_runtime, detector_trace_bssid,
-            (uint8_t)channel);
-        MY_LOG_INFO(TAG, "[DETECTOR_TRACE] locked_channel=%d", channel);
-    } else if (report_failure) {
-        MY_LOG_INFO(TAG, "[DETECTOR_TRACE] lock_failed_channel=%d error=%s",
-                    channel, esp_err_to_name(tune));
-    }
-    if (abort_defence_confirmation) {
-        (void)deauth_defence_runtime_abort_confirmation(
-            &detector_defence_runtime);
-    }
-}
-
-static void detector_trace_release_if_idle(void) {
-    int64_t now_ms = esp_timer_get_time() / 1000;
-    int channel = 0;
-    bool released = false;
-    portENTER_CRITICAL(&detector_event_lock);
-    if (detector_accepting && deauth_detector_active && detector_trace_requested &&
-        detector_trace_locked && detector_trace_last_activity_ms >= 0 &&
-        now_ms - detector_trace_last_activity_ms >= DETECTOR_TRACE_IDLE_RELEASE_MS) {
-        channel = detector_trace_locked_channel > 0
-                      ? detector_trace_locked_channel
-                      : deauth_detector_current_channel;
-        detector_trace_locked = false;
-        detector_trace_reset_locked();
-        deauth_detector_last_channel_hop = 0;
-        released = true;
-    }
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (released) {
-        MY_LOG_INFO(TAG,
-                    "[DETECTOR_TRACE] released_channel=%d reason=idle idle_ms=%d",
-                    channel, DETECTOR_TRACE_IDLE_RELEASE_MS);
-        MY_LOG_INFO(TAG, "[DETECTOR_TRACE] armed");
-    }
-}
-
-// No callback-owned allocation is ever freed. Generation checks discard late callbacks.
 static void deauth_detector_reset_events(void) {
     portENTER_CRITICAL(&detector_event_lock);
     ++detector_generation;
     detector_event_head = detector_event_count = detector_cache_count = 0;
-    detector_resolved_ssid_count = detector_resolved_ssid_replace = 0;
-    detector_targeted_scan_events_pending = 0;
-    memset(detector_resolved_ssids, 0,
-           DETECTOR_RESOLVED_SSID_CAPACITY * sizeof(*detector_resolved_ssids));
-    detector_dropped = 0;
-    detector_dropped_total = 0;
-    detector_details_mode = false;
-    detector_details_announced = false;
-    detector_trace_requested = false;
-    detector_trace_locked = false;
-    detector_defence_requested = false;
-    pmkid_probe_reset(&detector_pmkid_probe);
-    detector_trace_last_failure_ms = -2000;
-    detector_trace_reset_locked();
+    detector_dropped = detector_dropped_total = 0;
     memset(&detector_watch_filter, 0, sizeof(detector_watch_filter));
     detector_watch_enabled = false;
     memset(&detector_csa_rate, 0, sizeof(detector_csa_rate));
@@ -36557,181 +33006,32 @@ static void deauth_detector_close_events(void) {
     detector_accepting = false;
     ++detector_generation;
     detector_event_head = detector_event_count = 0;
-    detector_resolved_ssid_count = detector_resolved_ssid_replace = 0;
-    memset(detector_resolved_ssids, 0,
-           DETECTOR_RESOLVED_SSID_CAPACITY * sizeof(*detector_resolved_ssids));
-    detector_details_mode = false;
-    detector_details_announced = false;
-    detector_trace_requested = false;
-    detector_trace_locked = false;
-    detector_defence_requested = false;
-    pmkid_probe_reset(&detector_pmkid_probe);
-    detector_trace_last_failure_ms = -2000;
-    detector_trace_reset_locked();
+    detector_cache_count = 0;
     memset(&detector_watch_filter, 0, sizeof(detector_watch_filter));
     detector_watch_enabled = false;
     portEXIT_CRITICAL(&detector_event_lock);
 }
 
-static bool detector_defence_process_event(const detector_event_t *event) {
-    detector_defence_runtime.observation_log_suppressed = false;
-    if (!event || !detector_defence_requested ||
-        !detector_defence_runtime.started) return false;
-
-    deauth_defence_runtime_observation_t observation = {
-        .generation = event->generation,
-        .channel = (uint8_t)event->legacy_channel,
-        .rx_us = event->rx_us,
-    };
-    memcpy(observation.bssid, event->observation.bssid, 6U);
-    switch (event->kind) {
-        case DETECTOR_EVENT_DEAUTH:
-            // A protected unicast body cannot be interpreted as a reason code.
-            if ((event->deauth_prefix[1] & 0x40U) != 0U &&
-                (event->deauth_prefix[4] & 0x01U) == 0U) return false;
-            observation.trigger = DEF_TRIG_DEAUTH;
-            break;
-        case DETECTOR_EVENT_DISASSOC:
-            if ((event->management_prefix[1] & 0x40U) != 0U &&
-                (event->management_prefix[4] & 0x01U) == 0U) return false;
-            observation.trigger = DEF_TRIG_DISASSOC;
-            break;
-        case DETECTOR_EVENT_CSA:
-            observation.trigger = DEF_TRIG_CSA;
-            break;
-        case DETECTOR_EVENT_AUTH:
-        case DETECTOR_EVENT_ASSOC:
-        case DETECTOR_EVENT_REASSOC: {
-            uint8_t bssid[6], sta[6];
-            pmkid_probe_result_t result = pmkid_probe_observe(
-                &detector_pmkid_probe, event->management_prefix,
-                event->management_length, (uint8_t)event->legacy_channel,
-                event->rx_us, bssid, sta);
-            if (result != PMKID_PROBE_ASSOC_SEQUENCE) return false;
-            observation.trigger = DEF_TRIG_PMKID_PROBE;
-            memcpy(observation.bssid, bssid, sizeof(observation.bssid));
-            memcpy(observation.sta, sta, sizeof(observation.sta));
-            break;
-        }
-        default:
-            return false;
-    }
-    if (!deauth_defence_runtime_process(&detector_defence_runtime,
-                                        &observation)) return false;
-    return detector_defence_runtime.response_activity;
-}
-
-static void detector_forensic_log_event(const detector_event_t *event) {
-    if (!event || (event->kind != DETECTOR_EVENT_DEAUTH &&
-                   event->kind != DETECTOR_EVENT_DISASSOC)) return;
-
-    const uint8_t *frame = event->deauth_prefix;
-    char channel_text[4], rssi_text[5], reason_text[6];
-    if (event->legacy_channel >= 1 && event->legacy_channel <= 233) {
-        snprintf(channel_text, sizeof(channel_text), "%d",
-                 event->legacy_channel);
-    } else {
-        strcpy(channel_text, "-");
-    }
-    if (event->observation.rssi >= -127 && event->observation.rssi <= 0) {
-        snprintf(rssi_text, sizeof(rssi_text), "%d",
-                 (int)event->observation.rssi);
-    } else {
-        strcpy(rssi_text, "-");
-    }
-
-    const bool protected_frame = (frame[1] & 0x40U) != 0U;
-    const bool protected_unicast = protected_frame &&
-                                   (frame[4] & 0x01U) == 0U;
-    if (protected_unicast) {
-        strcpy(reason_text, "-");
-    } else {
-        unsigned reason = (unsigned)frame[24] |
-                          ((unsigned)frame[25] << 8);
-        snprintf(reason_text, sizeof(reason_text), "%u", reason);
-    }
-
-    uint16_t frame_control = (uint16_t)frame[0] |
-                             ((uint16_t)frame[1] << 8);
-    uint16_t sequence_control = (uint16_t)frame[22] |
-                                ((uint16_t)frame[23] << 8);
-    unsigned sequence = (unsigned)((sequence_control >> 4) & 0x0fffU);
-    uint64_t timestamp_us = event->rx_us < 0 ? 0U : (uint64_t)event->rx_us;
-
-    MY_LOG_INFO(
-        TAG,
-        "[DEAUTH_FORENSIC/1] FRAME=%s CH=%s BSSID=%02X:%02X:%02X:%02X:%02X:%02X TX=%02X:%02X:%02X:%02X:%02X:%02X DA=%02X:%02X:%02X:%02X:%02X:%02X RSSI=%s REASON=%s SEQ=%u RETRY=%u PROTECTED=%u FC=0x%04X TS_US=%llu",
-        event->kind == DETECTOR_EVENT_DEAUTH ? "deauth" : "disassoc",
-        channel_text,
-        frame[16], frame[17], frame[18], frame[19], frame[20], frame[21],
-        frame[10], frame[11], frame[12], frame[13], frame[14], frame[15],
-        frame[4], frame[5], frame[6], frame[7], frame[8], frame[9],
-        rssi_text, reason_text, sequence,
-        (frame[1] & 0x08U) != 0U ? 1U : 0U,
-        protected_frame ? 1U : 0U, (unsigned)frame_control,
-        (unsigned long long)timestamp_us);
-}
-
 static void deauth_detector_process_events(void) {
-    // Bounded batch: callback arrivals cannot keep this task from channel hopping/stopping.
+    // A bounded batch lets the worker continue hopping even under a burst of RX.
     for (size_t i = 0; i < DETECTOR_EVENT_CAPACITY; ++i) {
         detector_event_t event;
-        bool details = false;
-        bool trace_session = false;
-        uint32_t generation;
         portENTER_CRITICAL(&detector_event_lock);
-        if (!detector_accepting || !detector_event_count ||
-            (detector_details_mode && !detector_details_announced)) {
+        if (!detector_accepting || !detector_event_count) {
             portEXIT_CRITICAL(&detector_event_lock);
             break;
         }
         event = detector_events[detector_event_head];
-        generation = detector_generation;
         detector_event_head = (detector_event_head + 1) % DETECTOR_EVENT_CAPACITY;
         --detector_event_count;
-        details = detector_details_mode;
-        trace_session = detector_trace_requested;
         portEXIT_CRITICAL(&detector_event_lock);
+
         const csa_event_t *e = &event.observation;
-        if (details && (event.kind == DETECTOR_EVENT_DEAUTH ||
-                        event.kind == DETECTOR_EVENT_DISASSOC)) {
-            detector_forensic_log_event(&event);
-        }
-        bool defence_activity = detector_defence_process_event(&event);
-        bool suppress_active_log = detector_defence_requested &&
-            detector_defence_runtime.observation_log_suppressed;
         if (event.is_csa) {
             char line[CSA_LINE_SIZE];
             if (csa_format_line(e, line, sizeof(line))) MY_LOG_INFO(TAG, "%s", line);
-            // An observed channel announcement does not establish an attack.
+            continue;
         }
-        bool active_defence = detector_defence_requested &&
-                              detector_defence_runtime.started;
-        if (trace_session && (active_defence ? defence_activity :
-                                              event.kind == DETECTOR_EVENT_DEAUTH)) {
-            bool confirming_started = false;
-            int64_t now_ms = esp_timer_get_time() / 1000;
-            portENTER_CRITICAL(&detector_event_lock);
-            if (detector_accepting && deauth_detector_active &&
-                detector_generation == generation && detector_trace_requested) {
-                if (detector_trace_locked) {
-                    if (!memcmp(event.observation.bssid, detector_trace_bssid, 6))
-                        detector_trace_last_activity_ms = now_ms;
-                } else {
-                    confirming_started = detector_trace_observe_locked(&event, now_ms);
-                }
-            }
-            portEXIT_CRITICAL(&detector_event_lock);
-            if (confirming_started) {
-                MY_LOG_INFO(TAG,
-                            "[DETECTOR_TRACE] confirming_bssid=%02X:%02X:%02X:%02X:%02X:%02X first_channel=%d window_ms=%d",
-                            e->bssid[0], e->bssid[1], e->bssid[2], e->bssid[3], e->bssid[4], e->bssid[5],
-                            event.legacy_channel, DETECTOR_TRACE_CONFIRM_MS);
-            }
-        }
-        // Active Defence management observations are consumed by the worker.
-        // They never impersonate legacy/passive deauthentication output.
-        if (event.kind != DETECTOR_EVENT_DEAUTH) continue;
         led_status_notify_event(LED_STATUS_EVENT_THREAT);
         snprintf((char *)dd_oled_ssid, sizeof(dd_oled_ssid), "%.21s", event.legacy_ssid);
         snprintf((char *)dd_oled_bssid, sizeof(dd_oled_bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
@@ -36740,116 +33040,49 @@ static void deauth_detector_process_events(void) {
         dd_oled_rssi = e->rssi;
         ++dd_oled_count;
         dd_oled_dirty = true;
-        if (suppress_active_log) continue;
-        if (details) {
-            char ssid[33];
-            char bssid[18], tx[18], da[18], reason_text[6], line[256];
-            const uint8_t *frame = event.deauth_prefix;
-            detector_details_safe_ssid(ssid, event.legacy_ssid);
-            snprintf(bssid, sizeof(bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
-                     frame[16], frame[17], frame[18], frame[19], frame[20], frame[21]);
-            snprintf(tx, sizeof(tx), "%02X:%02X:%02X:%02X:%02X:%02X",
-                     frame[10], frame[11], frame[12], frame[13], frame[14], frame[15]);
-            snprintf(da, sizeof(da), "%02X:%02X:%02X:%02X:%02X:%02X",
-                     frame[4], frame[5], frame[6], frame[7], frame[8], frame[9]);
-            unsigned reason = (unsigned)frame[24] | ((unsigned)frame[25] << 8);
-            if ((frame[1] & 0x40U) && !(frame[4] & 0x01U)) {
-                // PMF encrypts the unicast frame body; these bytes are not a reason code.
-                strcpy(reason_text, "-");
-            } else {
-                snprintf(reason_text, sizeof(reason_text), "%u", reason);
-            }
-            int written = snprintf(line, sizeof(line),
-                                   "[DEAUTH_V2] CH: %d | BSSID: %s | TX: %s | DA: %s | RSSI: %d | REASON: %s | SSID: %s",
-                                   event.legacy_channel, bssid, tx, da, (int)e->rssi, reason_text, ssid);
-            if (written >= 0 && (size_t)written < sizeof(line)) MY_LOG_INFO(TAG, "%s", line);
-        } else {
-            MY_LOG_INFO(TAG, "[DEAUTH] CH: %d | AP: %s (%02X:%02X:%02X:%02X:%02X:%02X) | RSSI: %d",
-                        event.legacy_channel, event.legacy_ssid,
-                        e->bssid[0], e->bssid[1], e->bssid[2], e->bssid[3], e->bssid[4], e->bssid[5], (int)e->rssi);
-        }
+        MY_LOG_INFO(TAG, "[DEAUTH] CH: %d | AP: %s (%02X:%02X:%02X:%02X:%02X:%02X) | RSSI: %d",
+                    event.legacy_channel, event.legacy_ssid,
+                    e->bssid[0], e->bssid[1], e->bssid[2], e->bssid[3], e->bssid[4], e->bssid[5], (int)e->rssi);
     }
-    detector_trace_finish_if_due();
-    detector_ssid_resolver_poll();
-    (void)deauth_defence_runtime_poll_idle(&detector_defence_runtime);
-    detector_trace_release_if_idle();
 }
 
 static void deauth_detector_channel_hop(void) {
-    if (!deauth_detector_active) {
-        return;
-    }
-    int previous_channel_index = deauth_detector_channel_index;
-    int trace_channel = 0;
-    portENTER_CRITICAL(&detector_event_lock);
-    bool trace_locked = detector_trace_locked;
-    if (!trace_locked && detector_trace_confirming && detector_trace_candidate_count) {
-        trace_channel = detector_trace_candidates[detector_trace_hop_index].channel;
-        detector_trace_hop_index =
-            (detector_trace_hop_index + 1) % detector_trace_candidate_count;
-    }
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (trace_locked) return;
-    if (trace_channel) {
-        deauth_detector_current_channel = trace_channel;
-    } else if (deauth_detector_selected_mode && deauth_detector_selected_channels_count > 0) {
-        // Check if we're in selected channels mode
-        // Use selected channels only
-        deauth_detector_current_channel = deauth_detector_selected_channels[deauth_detector_channel_index];
-        
-        deauth_detector_channel_index++;
-        if (deauth_detector_channel_index >= deauth_detector_selected_channels_count) {
-            deauth_detector_channel_index = 0;
-        }
+    if (!deauth_detector_active) return;
+    if (deauth_detector_selected_mode && deauth_detector_selected_channels_count > 0) {
+        deauth_detector_current_channel =
+            deauth_detector_selected_channels[deauth_detector_channel_index];
+        deauth_detector_channel_index =
+            (deauth_detector_channel_index + 1) % deauth_detector_selected_channels_count;
     } else {
-        // Use dual-band channel hopping (all channels)
         deauth_detector_current_channel = dual_band_channels[deauth_detector_channel_index];
-        
-        deauth_detector_channel_index++;
-        if (deauth_detector_channel_index >= dual_band_channels_count) {
-            deauth_detector_channel_index = 0;
-        }
+        deauth_detector_channel_index =
+            (deauth_detector_channel_index + 1) % dual_band_channels_count;
     }
-    
-    esp_err_t result = detector_details_mode ?
-        (wifi_shield_deauth_profile_retune(
-             (uint8_t)deauth_detector_current_channel) ? ESP_OK :
-                                                        ESP_ERR_INVALID_STATE) :
-        esp_wifi_set_channel(deauth_detector_current_channel,
-                             WIFI_SECOND_CHAN_NONE);
+    esp_err_t result = esp_wifi_set_channel(deauth_detector_current_channel,
+                                            WIFI_SECOND_CHAN_NONE);
     if (result != ESP_OK) {
-        if (detector_details_mode)
-            deauth_detector_channel_index = previous_channel_index;
-        // At most one notice per two seconds; failed tuning never changes reported CSA RX.
         static int64_t last_notice_ms = -2000;
         int64_t now_ms = esp_timer_get_time() / 1000;
         if (now_ms - last_notice_ms >= 2000) {
-            MY_LOG_INFO(TAG, "Detector channel %d unavailable: %s", deauth_detector_current_channel, esp_err_to_name(result));
+            MY_LOG_INFO(TAG, "Detector channel %d unavailable: %s",
+                        deauth_detector_current_channel, esp_err_to_name(result));
             last_notice_ms = now_ms;
         }
     }
     deauth_detector_last_channel_hop = esp_timer_get_time() / 1000;
 }
 
-// Task that handles channel hopping for deauth_detector
 static void deauth_detector_task(void *pvParameters) {
     (void)pvParameters;
-    
     log_memory_info("deauth_detector_task");
     int64_t dd_oled_last_us = 0;
     int64_t overflow_last_ms = 0;
-    
     while (deauth_detector_active) {
-        // RX wakes the detector immediately; timeout retains hopping/idle duties.
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
-        
-        if (!deauth_detector_active) {
-            continue;
-        }
-        
+        if (!deauth_detector_active) continue;
         deauth_detector_process_events();
-        int64_t overflow_now_ms = esp_timer_get_time() / 1000;
-        if (overflow_now_ms - overflow_last_ms >= 2000) {
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (now_ms - overflow_last_ms >= 2000) {
             portENTER_CRITICAL(&detector_event_lock);
             uint32_t dropped = detector_dropped;
             detector_dropped = 0;
@@ -36858,21 +33091,10 @@ static void deauth_detector_task(void *pvParameters) {
             portEXIT_CRITICAL(&detector_event_lock);
             if (dropped) MY_LOG_INFO(TAG, "Detector event queue overflow: %lu observations dropped", (unsigned long)dropped);
             if (limited) MY_LOG_INFO(TAG, "Detector CSA rate capacity: %lu observations suppressed", (unsigned long)limited);
-            overflow_last_ms = overflow_now_ms;
+            overflow_last_ms = now_ms;
         }
-        // Force channel hop if 250ms passed
-        int64_t current_time = esp_timer_get_time() / 1000;
-        portENTER_CRITICAL(&detector_event_lock);
-        int hop_delay_ms = detector_trace_hop_delay_locked();
-        portEXIT_CRITICAL(&detector_event_lock);
-        bool time_expired =
-            (current_time - deauth_detector_last_channel_hop >= hop_delay_ms);
-        
-        if (time_expired) {
+        if (now_ms - deauth_detector_last_channel_hop >= sniffer_channel_hop_delay_ms)
             deauth_detector_channel_hop();
-        }
-        
-        // OLED update (~500ms)
         int64_t now_us = esp_timer_get_time();
         if (now_us - dd_oled_last_us > 500000) {
             dd_oled_last_us = now_us;
@@ -36890,77 +33112,35 @@ static void deauth_detector_task(void *pvParameters) {
             }
         }
     }
-    
     MY_LOG_INFO(TAG, "Deauth detector channel task ending");
     deauth_detector_task_handle = NULL;
     vTaskDelete(NULL);
 }
 
-// Bounded parse/copy only; the selected legacy/shared worker owns output.
 static bool deauth_detector_capture_packet(
     const uint8_t *frame, size_t sig_len, size_t dump_len,
     unsigned rx_state, int8_t rssi, uint8_t channel) {
     if (!frame || !deauth_detector_active) return false;
     portENTER_CRITICAL(&detector_event_lock);
     bool accepting = detector_accepting;
-    bool details = detector_details_mode;
-    bool defence = detector_defence_requested;
     uint32_t generation = detector_generation;
     portEXIT_CRITICAL(&detector_event_lock);
     if (!accepting) return false;
     size_t length;
-    if (!csa_capture_length(sig_len, dump_len, rx_state, &length)) return false;
-    if (!length) return false;
+    if (!csa_capture_length(sig_len, dump_len, rx_state, &length) || !length)
+        return false;
     detector_event_t event = {0};
     uint8_t subtype = frame[0] & 0xfcU;
-    if (!defence && (subtype == 0x80U || subtype == 0x50U)) {
-        detector_ssid_resolver_observe(frame, length, channel,
-                                       generation);
-    }
     if (subtype == 0xc0U) {
         if (length < DETECTOR_DEAUTH_PREFIX_SIZE) return false;
-        memcpy(event.deauth_prefix, frame, DETECTOR_DEAUTH_PREFIX_SIZE);
         memcpy(event.observation.bssid, frame + 16, 6);
         event.observation.rssi = rssi;
         event.legacy_channel = channel;
         strcpy(event.legacy_ssid, "<Unknown>");
-        event.kind = DETECTOR_EVENT_DEAUTH;
-    } else if ((details || defence) && subtype == 0xa0U) {
-        if (length < DETECTOR_DEAUTH_PREFIX_SIZE) return false;
-        memcpy(event.deauth_prefix, frame, DETECTOR_DEAUTH_PREFIX_SIZE);
-        size_t captured = length < DETECTOR_MGMT_PREFIX_SIZE
-                              ? length : DETECTOR_MGMT_PREFIX_SIZE;
-        memcpy(event.management_prefix, frame, captured);
-        event.management_length = (uint8_t)captured;
-        event.rx_us = esp_timer_get_time();
-        memcpy(event.observation.bssid, frame + 16, 6);
-        event.observation.rssi = rssi;
-        event.legacy_channel = channel;
-        event.kind = DETECTOR_EVENT_DISASSOC;
-    } else if (defence &&
-               (subtype == 0xb0U || subtype == 0x00U ||
-                subtype == 0x20U)) {
-        size_t minimum = subtype == 0xb0U ? 30U :
-                         subtype == 0x00U ? 28U : 34U;
-        if (length < minimum) return false;
-        size_t captured = length < DETECTOR_MGMT_PREFIX_SIZE
-                              ? length : DETECTOR_MGMT_PREFIX_SIZE;
-        memcpy(event.management_prefix, frame, captured);
-        event.management_length = (uint8_t)captured;
-        event.rx_us = esp_timer_get_time();
-        memcpy(event.observation.bssid, frame + 16, 6);
-        event.observation.rssi = rssi;
-        event.legacy_channel = channel;
-        event.kind = subtype == 0xb0U ? DETECTOR_EVENT_AUTH :
-                     subtype == 0x00U ? DETECTOR_EVENT_ASSOC :
-                                        DETECTOR_EVENT_REASSOC;
     } else {
         if (!csa_parse(frame, length, channel, rssi, &event.observation)) return false;
         event.is_csa = true;
-        event.kind = DETECTOR_EVENT_CSA;
     }
-    event.generation = generation;
-    if (!event.rx_us) event.rx_us = esp_timer_get_time();
     uint32_t now_ms = event.is_csa ? (uint32_t)(esp_timer_get_time() / 1000) : 0;
     portENTER_CRITICAL(&detector_event_lock);
     if (!detector_accepting || detector_generation != generation) {
@@ -36972,12 +33152,7 @@ static bool deauth_detector_capture_packet(
         portEXIT_CRITICAL(&detector_event_lock);
         return false;
     }
-    // Reserve eight entries so a deauth burst cannot starve CSA/Defence control events.
-    const bool bounded_forensic = event.kind == DETECTOR_EVENT_DEAUTH ||
-        (details && !defence && event.kind == DETECTOR_EVENT_DISASSOC);
-    if (detector_event_count >= (bounded_forensic
-                                     ? DETECTOR_DEAUTH_CAPACITY
-                                     : DETECTOR_EVENT_CAPACITY)) {
+    if (detector_event_count >= (event.is_csa ? DETECTOR_EVENT_CAPACITY : DETECTOR_DEAUTH_CAPACITY)) {
         if (detector_dropped != UINT32_MAX) ++detector_dropped;
         if (detector_dropped_total != UINT32_MAX) ++detector_dropped_total;
         portEXIT_CRITICAL(&detector_event_lock);
@@ -36987,22 +33162,20 @@ static bool deauth_detector_capture_packet(
         portEXIT_CRITICAL(&detector_event_lock);
         return false;
     }
-    char resolved_ssid[33];
-    if (detector_ssid_lookup_locked(event.observation.bssid, resolved_ssid)) {
+    char ssid[33];
+    if (detector_ssid_lookup_locked(event.observation.bssid, ssid)) {
         if (event.is_csa && !strcmp(event.observation.ssid, "<Unknown>")) {
             size_t n = 0;
-            while (n < 32 && resolved_ssid[n]) ++n;
-            csa_safe_ssid(event.observation.ssid,
-                          (const uint8_t *)resolved_ssid, n);
+            while (n < 32 && ssid[n]) ++n;
+            csa_safe_ssid(event.observation.ssid, (const uint8_t *)ssid, n);
         } else if (!event.is_csa) {
-            memcpy(event.legacy_ssid, resolved_ssid, sizeof(event.legacy_ssid));
+            memcpy(event.legacy_ssid, ssid, sizeof(event.legacy_ssid));
         }
     }
     size_t tail = (detector_event_head + detector_event_count) % DETECTOR_EVENT_CAPACITY;
     detector_events[tail] = event;
     ++detector_event_count;
     portEXIT_CRITICAL(&detector_event_lock);
-    if (defence) deauth_defence_runtime_notify(&detector_defence_runtime);
     return true;
 }
 
@@ -37013,120 +33186,6 @@ static void deauth_detector_promiscuous_callback(
     (void)deauth_detector_capture_packet(
         pkt->payload, pkt->rx_ctrl.sig_len, pkt->rx_ctrl.dump_len,
         pkt->rx_ctrl.rx_state, pkt->rx_ctrl.rssi, pkt->rx_ctrl.channel);
-}
-
-static bool deauth_detector_v2_profile_validate(void *opaque) {
-    detector_v2_context_t *context = opaque;
-    return context != NULL && context == detector_v2_context &&
-           detector_events == context->events &&
-           detector_cache == context->cache &&
-           detector_resolved_ssids == context->resolved_ssids &&
-           detector_trace_candidates == context->trace_candidates &&
-           detector_watch_filter_storage == &context->watch_filter;
-}
-
-static void deauth_detector_v2_profile_wipe(void *opaque) {
-    detector_v2_context_t *context = opaque;
-    uint32_t dropped = detector_dropped_total;
-    deauth_detector_close_events();
-    if (detector_defence_runtime.started) {
-        deauth_defence_runtime_request_stop(&detector_defence_runtime);
-        if (deauth_defence_runtime_join(&detector_defence_runtime, 0U)) {
-            deauth_defence_runtime_quiesce(&detector_defence_runtime);
-            deauth_defence_runtime_finish_stop(&detector_defence_runtime,
-                                               dropped);
-        }
-    }
-    deauth_detector_v2_context_release(context);
-}
-
-static bool deauth_detector_v2_profile_consume(
-    void *opaque, const wifi_security_frame_slot_t *slot,
-    const wifi_security_decoded_t *decoded) {
-    (void)opaque;
-    (void)slot;
-    (void)decoded;
-    return false;
-}
-
-static void deauth_detector_v2_profile_uncertainty(
-    void *opaque, wifi_security_session_result_t result, bool owned) {
-    (void)opaque;
-    (void)result;
-    (void)owned;
-}
-
-static bool deauth_detector_v2_borrowed_receive(
-    void *opaque, uint32_t runtime_generation,
-    const wifi_security_rx_view_t *observation) {
-    detector_v2_context_t *context = opaque;
-    if (context == NULL || observation == NULL ||
-        observation->packet_class != WIFI_SECURITY_RECEIVE_MGMT ||
-        observation->bytes == NULL || runtime_generation == 0U)
-        return false;
-    portENTER_CRITICAL(&detector_event_lock);
-    bool current = context == detector_v2_context;
-    if (current && context->runtime_generation == 0U)
-        context->runtime_generation = runtime_generation;
-    current = current && context->runtime_generation == runtime_generation;
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (!current) return false;
-    bool accepted = deauth_detector_capture_packet(
-        observation->bytes, observation->signal_length,
-        observation->dump_length, observation->rx_state,
-        observation->rssi, observation->channel);
-    if (accepted) security_notify(NULL);
-    return accepted;
-}
-
-static void deauth_detector_v2_worker_poll(void *opaque) {
-    detector_v2_context_t *context = opaque;
-    if (context == NULL || context != detector_v2_context ||
-        !deauth_detector_active)
-        return;
-    deauth_detector_process_events();
-    int64_t now_ms = esp_timer_get_time() / 1000;
-    if (now_ms - context->overflow_last_ms >= 2000) {
-        portENTER_CRITICAL(&detector_event_lock);
-        uint32_t dropped = detector_dropped;
-        detector_dropped = 0;
-        uint32_t limited = detector_csa_rate.capacity_dropped;
-        detector_csa_rate.capacity_dropped = 0;
-        portEXIT_CRITICAL(&detector_event_lock);
-        if (dropped)
-            MY_LOG_INFO(TAG,
-                "Detector event queue overflow: %lu observations dropped",
-                (unsigned long)dropped);
-        if (limited)
-            MY_LOG_INFO(TAG,
-                "Detector CSA rate capacity: %lu observations suppressed",
-                (unsigned long)limited);
-        context->overflow_last_ms = now_ms;
-    }
-    portENTER_CRITICAL(&detector_event_lock);
-    int hop_delay_ms = detector_trace_hop_delay_locked();
-    portEXIT_CRITICAL(&detector_event_lock);
-    if (now_ms - deauth_detector_last_channel_hop >= hop_delay_ms)
-        deauth_detector_channel_hop();
-    int64_t now_us = esp_timer_get_time();
-    if (now_us - context->oled_last_us > 500000) {
-        context->oled_last_us = now_us;
-        if (dd_oled_dirty) {
-            dd_oled_dirty = false;
-            char l2[64], l3[64], l4[64];
-            snprintf(l2, sizeof(l2), ">> %s", (const char *)dd_oled_ssid);
-            snprintf(l3, sizeof(l3), "  %s", (const char *)dd_oled_bssid);
-            snprintf(l4, sizeof(l4), "Ch%d %ddB #%lu", dd_oled_ch,
-                     dd_oled_rssi, (unsigned long)dd_oled_count);
-            oled_display_update_full("> Deauth Detect", l2, l3, l4);
-        } else {
-            char l3[64];
-            snprintf(l3, sizeof(l3), "  Ch %d scanning",
-                     deauth_detector_current_channel);
-            oled_display_update_full("> Deauth Detect", "  Monitoring...",
-                                     l3, "  No attacks yet");
-        }
-    }
 }
 
 // === WARDRIVE HELPER FUNCTIONS ===

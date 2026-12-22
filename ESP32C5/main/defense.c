@@ -7,13 +7,14 @@
 #include <string.h>
 
 #include "deauth_target_core.h"
+#include "defense_decoy.h"
 
 /* Unified passive defense session on wifi_security_runtime. One session, one
  * worker, one promiscuous callback, one flat alert printer. Lifecycle shape
  * follows wps_guard.c (epoch + cleanup attempt + validate/wipe/uncertainty)
  * so it reuses the same proven radio-lease guarantees. */
 
-#define DEFENSE_MAX_HOP_CHANNELS 32U
+#define DEFENSE_MAX_HOP_CHANNELS 64U
 
 typedef struct {
     defense_runtime_hooks_t runtime;
@@ -21,20 +22,25 @@ typedef struct {
     defense_core_t *core; /* Caller-owned PSRAM storage, bound at init. */
     defense_status_t last_status;
 
-    wifi_shield_target_t *targets;
+    defense_target_t *targets;
     size_t target_count;
     size_t allocation_count;
 
     /* --only filter. Empty means "all BSSIDs". */
     deauth_target_filter_t filter;
     bool only;
-    bool active; /* --active: arm counter-measures (Stage 1: parsed, inert). */
+    bool active; /* --active: opt-in for the bounded PMKID-M1 decoy. */
 
     /* Channel hop manager. */
     uint8_t hop_channels[DEFENSE_MAX_HOP_CHANNELS];
     size_t hop_count;
     size_t hop_index;
     uint64_t hop_last_us;
+    uint8_t current_channel;
+    uint32_t tune_failures;
+    defense_csa_state_t csa;
+    defense_pmkid_state_t pmkid;
+    defense_decoy_state_t decoy;
 
     uint32_t report_sequence;
     uint32_t runtime_baseline_generation;
@@ -123,6 +129,12 @@ static void status_locked(defense_status_t *status)
     }
     status->running = def.running;
     status->stopping = def.stopping;
+    if (def.targets != NULL) {
+        status->hop_channels = (uint8_t)def.hop_count;
+        status->dwell_ms = (uint32_t)(DEFENSE_HOP_DWELL_US / 1000U);
+        status->current_channel = def.current_channel;
+        status->tune_failures = def.tune_failures;
+    }
 }
 
 static void record_output_failure(void)
@@ -171,6 +183,21 @@ static bool publish_terminal(const char *outcome)
            publish(line, (size_t)length);
 }
 
+static bool publish_decoy_attempt(const defense_decoy_request_t *request,
+                                  bool accepted)
+{
+    char line[DEFENSE_LINE_MAX];
+    int length = snprintf(line, sizeof(line),
+        "[DEFENSE] ACTION TYPE=decoy_pmkid_m1 "
+        "BSSID=%02X:%02X:%02X:%02X:%02X:%02X CH=%u OUTCOME=%s\r\n",
+        request->bssid[0], request->bssid[1], request->bssid[2],
+        request->bssid[3], request->bssid[4], request->bssid[5],
+        (unsigned)request->channel,
+        accepted ? "tx_accepted" : "tx_failed");
+    return length > 0 && (size_t)length < sizeof(line) &&
+           publish(line, (size_t)length);
+}
+
 static const char *result_outcome(wifi_security_session_result_t result,
                                   bool stopping)
 {
@@ -212,7 +239,7 @@ static bool parse_index(const char *text, size_t *index)
     return true;
 }
 
-static void release_snapshot(wifi_shield_target_t *targets,
+static void release_snapshot(defense_target_t *targets,
                              size_t allocation_count)
 {
     if (targets == NULL) return;
@@ -226,7 +253,8 @@ static void build_hop_channels_locked(void)
     def.hop_count = 0U;
     def.hop_index = 0U;
     def.hop_last_us = 0U;
-    for (size_t i = 0; i < def.target_count &&
+    size_t entries = def.only ? def.target_count : def.allocation_count;
+    for (size_t i = 0; i < entries &&
                        def.hop_count < DEFENSE_MAX_HOP_CHANNELS; ++i) {
         uint8_t ch = def.targets[i].channel;
         if (ch == 0U) continue;
@@ -254,7 +282,7 @@ static bool feature_validate(void *context)
 static void feature_wipe(void *context)
 {
     (void)context;
-    wifi_shield_target_t *targets;
+    defense_target_t *targets;
     size_t allocation_count;
     enter();
     targets = def.targets;
@@ -263,11 +291,20 @@ static void feature_wipe(void *context)
     merge_runtime_status_locked(&def.last_status);
     def.last_status.running = false;
     def.last_status.stopping = false;
+    def.last_status.hop_channels = (uint8_t)def.hop_count;
+    def.last_status.dwell_ms = (uint32_t)(DEFENSE_HOP_DWELL_US / 1000U);
+    def.last_status.current_channel = def.current_channel;
+    def.last_status.tune_failures = def.tune_failures;
     def.targets = NULL;
     def.target_count = 0U;
     def.allocation_count = 0U;
     def.hop_count = 0U;
     def.hop_index = 0U;
+    def.current_channel = 0U;
+    def.tune_failures = 0U;
+    defense_csa_reset(&def.csa);
+    defense_pmkid_reset(&def.pmkid);
+    defense_decoy_reset(&def.decoy);
     def.starting = false;
     def.runtime_start_committed = false;
     def.running = false;
@@ -305,20 +342,98 @@ static void feature_worker_poll(void *context)
 {
     (void)context;
     enter();
-    bool run = def.running && !def.stopping && def.targets != NULL &&
-               def.hop_count > 1U;
+    bool run = def.running && !def.stopping && def.targets != NULL;
     uint8_t next = 0U;
+    size_t next_index = 0U;
+    uint64_t now = 0U;
+    bool csa_tune = false;
+    defense_alert_t csa_alert;
+    bool have_csa_alert = false;
+    defense_alert_t pmkid_alert;
+    bool have_pmkid_alert = false;
     if (run) {
-        uint64_t now = def.runtime.monotonic_us(def.runtime.context);
-        if (now - def.hop_last_us >= DEFENSE_HOP_DWELL_US) {
-            def.hop_index = (def.hop_index + 1U) % def.hop_count;
-            next = def.hop_channels[def.hop_index];
-            def.hop_last_us = now;
+        now = def.runtime.monotonic_us(def.runtime.context);
+        merge_runtime_status_locked(&def.core->status);
+        defense_csa_result_t verdict;
+        if (defense_csa_poll(&def.csa, def.current_channel, now,
+                             def.core->status.rx_drops, &verdict)) {
+            defense_core_csa_verdict(def.core, &verdict, &csa_alert);
+            have_csa_alert = true;
+        }
+        defense_pmkid_result_t pmkid_verdict;
+        if (defense_pmkid_poll(&def.pmkid, def.current_channel, now,
+                               def.core->status.rx_drops, &pmkid_verdict)) {
+            defense_core_pmkid_verdict(def.core, &pmkid_verdict, &pmkid_alert);
+            have_pmkid_alert = true;
+        }
+        uint8_t requested = defense_csa_requested_channel(&def.csa);
+        if (requested == 0U)
+            requested = defense_pmkid_requested_channel(&def.pmkid);
+        if (requested != 0U && requested != def.current_channel) {
+            next = requested;
+            csa_tune = true;
+        } else if (requested == 0U && def.hop_count > 1U &&
+                   now >= def.hop_last_us &&
+                   now - def.hop_last_us >= DEFENSE_HOP_DWELL_US) {
+            next_index = (def.hop_index + 1U) % def.hop_count;
+            next = def.hop_channels[next_index];
         }
     }
     leave();
-    if (next != 0U && def.runtime.hop_channel != NULL)
-        (void)def.runtime.hop_channel(def.runtime.context, next);
+    if (have_csa_alert && !publish_alert(&csa_alert)) return;
+    if (have_pmkid_alert && !publish_alert(&pmkid_alert)) return;
+    defense_decoy_request_t decoy_request;
+    bool send_decoy = false;
+    enter();
+    if (def.running && !def.stopping && def.active && def.only &&
+        def.targets != NULL) {
+        wifi_security_runtime_status_t runtime = {0};
+        def.runtime.status_snapshot(def.runtime.context, &runtime);
+        if (runtime.running && runtime.module == WIFI_SECURITY_MODULE_DEFENSE &&
+            runtime.generation != def.runtime_baseline_generation) {
+            uint64_t tx_now = def.runtime.monotonic_us(def.runtime.context);
+            for (size_t i = 0; i < def.target_count; ++i) {
+                const defense_target_t *target = &def.targets[i];
+                if (target->channel != def.current_channel ||
+                    !target->wpa2_psk_ccmp) continue;
+                if (defense_decoy_take(&def.decoy, def.active, def.only,
+                                        target->wpa2_psk_ccmp,
+                                        target->bssid, def.current_channel,
+                                        tx_now, &decoy_request)) {
+                    send_decoy = true;
+                    increment(&def.core->status.decoy_tx_attempts);
+                    defense_pmkid_invalidate_coverage(&def.pmkid);
+                    break;
+                }
+            }
+        }
+    }
+    leave();
+    if (send_decoy) {
+        bool accepted = def.runtime.transmit_decoy(
+            def.runtime.context, decoy_request.bssid, decoy_request.station,
+            decoy_request.channel);
+        enter();
+        if (accepted) increment(&def.core->status.decoy_tx_accepted);
+        else increment(&def.core->status.decoy_tx_failed);
+        leave();
+        (void)publish_decoy_attempt(&decoy_request, accepted);
+        return;
+    }
+    if (next != 0U && def.runtime.hop_channel != NULL) {
+        bool tuned = def.runtime.hop_channel(def.runtime.context, next);
+        enter();
+        if (def.targets != NULL) {
+            def.hop_last_us = now;
+            if (csa_tune) defense_csa_tuned(&def.csa, next, now, tuned);
+            if (tuned) {
+                if (!csa_tune) def.hop_index = next_index;
+                def.current_channel = next;
+            }
+            else increment(&def.tune_failures);
+        }
+        leave();
+    }
 }
 
 static bool feature_consume(void *context, const wifi_security_frame_slot_t *slot,
@@ -332,17 +447,64 @@ static bool feature_consume(void *context, const wifi_security_frame_slot_t *slo
         leave();
         return true;
     }
-    /* --only: restrict to the selected BSSIDs. */
+    /* Foreign beacons can be twin candidates, but cannot feed other
+     * --only detectors. */
     if (def.only && !deauth_target_contains(&def.filter, decoded->bssid)) {
+        defense_alert_t twin;
+        size_t twin_count = defense_core_observe_twin(
+            def.core, slot->bytes, slot->captured_len, slot->channel,
+            slot->timestamp_us, &twin, 1U);
         increment(&def.core->status.filtered);
         leave();
-        return true;
+        return twin_count == 0U || publish_alert(&twin);
     }
     uint64_t now_us = slot->timestamp_us;
+    defense_pmkid_observation_t pmkid_observation;
+    bool has_pmkid = defense_pmkid_parse(
+        slot->bytes, slot->captured_len, decoded, slot->channel, now_us,
+        &pmkid_observation);
+    if (has_pmkid) {
+        merge_runtime_status_locked(&def.core->status);
+        (void)defense_pmkid_observe(&def.pmkid, &pmkid_observation,
+                                    def.current_channel,
+                                    def.core->status.rx_drops);
+    }
+    if (def.active && def.only) {
+        if (decoded->kind == WIFI_SEC_FRAME_MGMT &&
+            (decoded->subtype == 0x0cU || decoded->subtype == 0x0aU))
+            defense_decoy_deauth(&def.decoy, decoded->bssid,
+                                  slot->channel, now_us);
+        if (has_pmkid && pmkid_observation.message == DEFENSE_PMKID_M1)
+            defense_decoy_m1(&def.decoy, pmkid_observation.bssid,
+                              pmkid_observation.station,
+                              pmkid_observation.channel, now_us);
+    }
+    if (decoded->kind == WIFI_SEC_FRAME_BEACON)
+        defense_csa_beacon(&def.csa, decoded->bssid, slot->channel);
     defense_alert_t alerts[6];
     size_t produced = defense_core_observe(
         def.core, slot->bytes, slot->captured_len, decoded, slot->truncated,
         slot->channel, slot->rssi, now_us, alerts, 6U);
+    for (size_t i = 0; i < produced; ++i) {
+        if (alerts[i].source != DEFENSE_SOURCE_CSA ||
+            strcmp(alerts[i].type, "csa") != 0) continue;
+        uint8_t to = (uint8_t)alerts[i].count;
+        bool allowed = false;
+        for (size_t j = 0; j < def.hop_count; ++j)
+            if (def.hop_channels[j] == to) { allowed = true; break; }
+        uint16_t interval_tu = 100U;
+        if ((decoded->kind == WIFI_SEC_FRAME_BEACON ||
+             decoded->kind == WIFI_SEC_FRAME_PROBE_RESPONSE) &&
+            slot->captured_len >= 34U)
+            interval_tu = (uint16_t)slot->bytes[32] |
+                          ((uint16_t)slot->bytes[33] << 8U);
+        merge_runtime_status_locked(&def.core->status);
+        if (defense_csa_arm(&def.csa, alerts[i].bssid, slot->channel, to,
+                            interval_tu, allowed, now_us,
+                            def.core->status.rx_drops) &&
+            def.current_channel == to)
+            defense_csa_tuned(&def.csa, to, now_us, true);
+    }
     leave();
 
     for (size_t i = 0; i < produced; ++i)
@@ -433,6 +595,7 @@ bool defense_init(const defense_runtime_hooks_t *runtime_hooks,
         runtime_hooks->monotonic_us == NULL ||
         runtime_hooks->status_snapshot == NULL ||
         runtime_hooks->hop_channel == NULL || runtime_hooks->start == NULL ||
+        runtime_hooks->transmit_decoy == NULL ||
         runtime_hooks->stop == NULL || output_hooks->enter == NULL ||
         output_hooks->leave == NULL || output_hooks->write == NULL ||
         output_hooks->complete == NULL || output_hooks->idle == NULL)
@@ -502,6 +665,7 @@ static int start_command(int argc, char **argv)
         ++i;
     }
     if (i != argc) return diagnostic("invalid");
+    if (active && !only) return diagnostic("invalid");
 
     enter();
     if (context_live_locked() || def.active_cleanup_attempt != 0U ||
@@ -528,9 +692,9 @@ static int start_command(int argc, char **argv)
     def.runtime_baseline_generation = runtime_status.generation;
     leave();
 
-    wifi_shield_target_t *targets = NULL;
+    defense_target_t *targets = NULL;
     size_t allocation_count = 0U;
-    if (!def.runtime.scan_snapshot(def.runtime.context, &targets,
+    if (!def.runtime.scan_snapshot(def.runtime.context, only, &targets,
                                    &allocation_count) ||
         targets == NULL || allocation_count == 0U) {
         if (targets != NULL) release_snapshot(targets, allocation_count);
@@ -584,20 +748,14 @@ static int start_command(int argc, char **argv)
             secure_zero(targets + target_count,
                         (allocation_count - target_count) * sizeof(*targets));
     } else {
-        /* All BSSIDs: keep every entry with a usable channel. */
-        size_t kept = 0U;
-        for (size_t s = 0; s < allocation_count; ++s) {
-            if (targets[s].channel == 0U) continue;
-            if (kept != s) targets[kept] = targets[s];
-            ++kept;
-        }
-        target_count = kept;
-        if (target_count == 0U) valid = false;
-        if (valid && target_count < allocation_count)
-            secure_zero(targets + target_count,
-                        (allocation_count - target_count) * sizeof(*targets));
+        /* Unfiltered monitoring uses the regulatory channel plan, never the
+         * BSSIDs or channel set from a previous scan. */
+        target_count = 0U;
     }
 
+    if (valid && !defense_core_set_trusted(def.core, only ? targets : NULL,
+                                           only ? target_count : 0U))
+        valid = false;
     if (!valid) {
         release_snapshot(targets, allocation_count);
         enter();
@@ -633,12 +791,13 @@ static int start_command(int argc, char **argv)
     def.allocation_count = allocation_count;
     def.filter = filter;
     build_hop_channels_locked();
+    def.current_channel = def.hop_channels[0];
     uint32_t report_sequence = def.report_sequence;
     leave();
 
     const wifi_security_session_config_t config = {
         .module = WIFI_SECURITY_MODULE_DEFENSE,
-        .initial_channel = targets[0].channel,
+        .initial_channel = def.hop_channels[0],
         .context = &def,
         .consume = feature_consume,
         .worker_poll = feature_worker_poll,
@@ -662,6 +821,10 @@ static int start_command(int argc, char **argv)
         def.runtime.start(def.runtime.context, targets, target_count, &config);
     if (result != WIFI_SECURITY_SESSION_OK) {
         enter();
+        if (result == WIFI_SECURITY_SESSION_CHANNEL_FAILED) {
+            if (def.targets != NULL) increment(&def.tune_failures);
+            else increment(&def.last_status.tune_failures);
+        }
         bool reported = def.report_sequence != report_sequence;
         bool cancelled_epoch = result == WIFI_SECURITY_SESSION_CANCELLED ||
             (def.active_epoch == epoch &&
@@ -690,6 +853,7 @@ static int start_command(int argc, char **argv)
         def.runtime_start_committed = false;
         def.running = true;
         def.stopping = false;
+        def.hop_last_us = def.runtime.monotonic_us(def.runtime.context);
     }
     leave();
     if (cancelled) {

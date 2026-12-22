@@ -5,7 +5,7 @@
 
 #include "defense_core.h"
 #include "wifi_security_runtime.h"
-#include "wifi_shield_channel.h"
+#include "defense_target.h"
 
 #define DEFENSE_SCAN_TIMEOUT_MS 250U
 #define DEFENSE_OUTPUT_TIMEOUT_MS 250U
@@ -20,17 +20,20 @@ typedef struct {
     void *context;
     void (*enter)(void *context);
     void (*leave)(void *context);
-    bool (*scan_snapshot)(void *context, wifi_shield_target_t **targets,
+    bool (*scan_snapshot)(void *context, bool only, defense_target_t **targets,
                           size_t *count);
-    void (*scan_release)(void *context, wifi_shield_target_t *targets,
+    void (*scan_release)(void *context, defense_target_t *targets,
                          size_t count);
     uint64_t (*monotonic_us)(void *context);
     void (*status_snapshot)(void *context,
                             wifi_security_runtime_status_t *status);
     /* Tune the shared radio to `channel` from the worker-poll context. */
     bool (*hop_channel)(void *context, uint8_t channel);
+    /* Worker-only raw non-QoS EAPOL decoy attempt on the selected channel. */
+    bool (*transmit_decoy)(void *context, const uint8_t bssid[6],
+                           const uint8_t station[6], uint8_t channel);
     wifi_security_session_result_t (*start)(
-        void *context, const wifi_shield_target_t *targets, size_t count,
+        void *context, const defense_target_t *targets, size_t count,
         const wifi_security_session_config_t *config);
     bool (*stop)(void *context, uint32_t timeout_ms);
 } defense_runtime_hooks_t;

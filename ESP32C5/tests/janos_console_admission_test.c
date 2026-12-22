@@ -41,7 +41,7 @@ static void shield_policy_and_controls(void)
         {"wifi_trust", "baseline"}, {"wifi_trust", "stop"},
         {"client_isolation_audit", "start"}, {"router_audit", "scan_passive"},
         {"router_audit", "scan_standard"}, {"router_audit", "db_verify"},
-        {"router_audit", "db_install"}, {"deauth_detector_v2", "defence"},
+        {"router_audit", "db_install"}, {"deauth_detector", "--only"},
         {"start_portal", NULL}, {"sta_mac", "set"},
         {"test_radio_channel", "6"}, {"test_radio_channels", NULL},
         {"reboot", NULL}, {"unknown_command", NULL},
@@ -182,36 +182,17 @@ static void policy_matrix(void)
         {JANOS_RADIO_OWNER_LEGACY, "start_portal", NULL, 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_LEGACY, "ping", NULL, 1, false, JANOS_CONSOLE_ADMIT},
         {JANOS_RADIO_OWNER_LEGACY, "version", NULL, 1, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "stop", NULL, 1, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "help", NULL, 1, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "ping", NULL, 1, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "version", NULL, 1, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "show_scan_results", NULL, 1, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "wps", "status", 1, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "wifi_analyzer", "status", 1, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "reboot", NULL, 1, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "wps", "stop", 1, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "wifi_analyzer", "stop", 1, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "deauth_detector_v2", NULL, 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "scan_networks", NULL, 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "wifi_analyzer", "scan", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "wps", "verify", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "start_portal", NULL, 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "sta_mac", "set", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "test_radio_channel", "6", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_NONE, "client_isolation_audit", "start", 0, false, JANOS_CONSOLE_ADMIT},
         {JANOS_RADIO_OWNER_NONE, "client_isolation_audit", "start", 1, false, JANOS_CONSOLE_BUSY_COMMAND_IN_PROGRESS},
         {JANOS_RADIO_OWNER_NONE, "client_isolation_audit", "start", 0, true, JANOS_CONSOLE_BUSY_WIFI_ANALYZER},
         {JANOS_RADIO_OWNER_LEGACY, "client_isolation_audit", "start", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_ANALYZER, "client_isolation_audit", "start", 0, true, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_WPS, "client_isolation_audit", "start", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_DEFENCE, "client_isolation_audit", "start", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_SECURITY_MONITOR, "client_isolation_audit", "start", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_NONE, "client_isolation_audit", "status", 1, true, JANOS_CONSOLE_ADMIT},
         {JANOS_RADIO_OWNER_LEGACY, "client_isolation_audit", "status", 1, false, JANOS_CONSOLE_ADMIT},
         {JANOS_RADIO_OWNER_ANALYZER, "client_isolation_audit", "status", 1, true, JANOS_CONSOLE_ADMIT},
         {JANOS_RADIO_OWNER_WPS, "client_isolation_audit", "status", 1, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "client_isolation_audit", "status", 1, false, JANOS_CONSOLE_ADMIT},
         {JANOS_RADIO_OWNER_SECURITY_MONITOR, "client_isolation_audit", "status", 1, false, JANOS_CONSOLE_ADMIT},
         {JANOS_RADIO_OWNER_NONE, "client_isolation_audit", "stop", 0, false, JANOS_CONSOLE_ADMIT},
         {JANOS_RADIO_OWNER_NONE, "router_audit", "status", 1, true, JANOS_CONSOLE_ADMIT},
@@ -224,7 +205,6 @@ static void policy_matrix(void)
         {JANOS_RADIO_OWNER_LEGACY, "router_audit", "scan_passive", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_NONE, "router_audit", "db_verify", 1, false, JANOS_CONSOLE_BUSY_COMMAND_IN_PROGRESS},
         {JANOS_RADIO_OWNER_NONE, "router_audit", "db_install", 0, false, JANOS_CONSOLE_ADMIT},
-        {JANOS_RADIO_OWNER_DEFENCE, "router_audit", "db_install", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -280,7 +260,7 @@ static void security_policy_matrix(void)
         {JANOS_RADIO_OWNER_SECURITY_MONITOR, "wps", "verify", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_SECURITY_MONITOR, "wps", "status", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_SECURITY_MONITOR, "wps", "stop", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
-        {JANOS_RADIO_OWNER_SECURITY_MONITOR, "deauth_detector_v2", "defence", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
+        {JANOS_RADIO_OWNER_SECURITY_MONITOR, "deauth_detector", "--only", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_SECURITY_MONITOR, "start_portal", NULL, 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_SECURITY_MONITOR, "sta_mac", "set", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
         {JANOS_RADIO_OWNER_SECURITY_MONITOR, "test_radio_channel", "6", 0, false, JANOS_CONSOLE_BUSY_RADIO_LEASE},
@@ -504,22 +484,13 @@ static void bare_download_preempts_active_owners_without_releasing_lease(void)
                                          &token) == JANOS_CONSOLE_ADMIT);
 }
 
-static void defence_command_reserves_its_own_long_lived_owner(void)
+static void legacy_deauth_reserves_legacy_owner(void)
 {
     janos_radio_lease_t lease;
     janos_radio_lease_init(&lease);
     janos_console_admission_token_t token = {0};
     assert(janos_console_admission_begin(
-        &lease, "deauth_detector_v2", "defence", 0U, false, &token) ==
-        JANOS_CONSOLE_ADMIT);
-    assert(token.owner == JANOS_RADIO_OWNER_NONE && token.generation == 0U);
-    janos_radio_lease_snapshot_t snapshot = janos_radio_lease_snapshot(&lease);
-    assert(snapshot.owner == JANOS_RADIO_OWNER_NONE);
-    assert(snapshot.state == JANOS_RADIO_LEASE_IDLE);
-    assert(janos_console_admission_end(&lease, token));
-
-    assert(janos_console_admission_begin(
-        &lease, "deauth_detector_v2", "--only", 0U, false, &token) ==
+        &lease, "deauth_detector", "--only", 0U, false, &token) ==
         JANOS_CONSOLE_ADMIT);
     assert(token.owner == JANOS_RADIO_OWNER_LEGACY && token.generation != 0U);
     assert(janos_console_admission_end(&lease, token));
@@ -548,35 +519,6 @@ static void client_isolation_holds_a_legacy_transaction(void)
     assert(janos_console_admission_end(&lease, owner));
 }
 
-static void only_quarantined_defence_can_reboot(void)
-{
-    janos_radio_lease_t lease;
-    janos_radio_lease_init(&lease);
-    janos_console_admission_token_t token = {0};
-    uint32_t generation = 0U;
-    assert(janos_radio_lease_acquire(&lease, JANOS_RADIO_OWNER_DEFENCE,
-                                     &generation) == JANOS_RADIO_LEASE_OK);
-    assert(janos_radio_lease_mark_running(&lease, JANOS_RADIO_OWNER_DEFENCE,
-                                          generation));
-    assert(janos_console_admission_begin(&lease, "reboot", NULL, 0U, false,
-                                         &token) ==
-           JANOS_CONSOLE_BUSY_RADIO_LEASE);
-    assert(janos_radio_lease_begin_cleanup(&lease, JANOS_RADIO_OWNER_DEFENCE,
-                                           generation));
-    assert(!janos_radio_lease_finish_cleanup(&lease,
-                                              JANOS_RADIO_OWNER_DEFENCE,
-                                              generation, false));
-    assert(janos_console_admission_begin(&lease, "reboot", NULL, 0U, false,
-                                         &token) == JANOS_CONSOLE_ADMIT);
-    assert(token.owner == JANOS_RADIO_OWNER_NONE && token.generation == 0U);
-    assert(janos_console_admission_begin(&lease, "reboot", "now", 0U, false,
-                                         &token) ==
-           JANOS_CONSOLE_BUSY_RADIO_LEASE);
-    assert(janos_console_admission_begin(&lease, "reboot", NULL, 1U, false,
-                                         &token) ==
-           JANOS_CONSOLE_BUSY_RADIO_LEASE);
-}
-
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "shield-policy") == 0) {
@@ -600,9 +542,8 @@ int main(int argc, char **argv)
     busy_wire_is_byte_stable();
     stale_startup_tokens_cannot_release_or_cancel_new_owners();
     bare_download_preempts_active_owners_without_releasing_lease();
-    defence_command_reserves_its_own_long_lived_owner();
+    legacy_deauth_reserves_legacy_owner();
     client_isolation_holds_a_legacy_transaction();
-    only_quarantined_defence_can_reboot();
     puts("PASS: JanOS console admission policy");
     return 0;
 }

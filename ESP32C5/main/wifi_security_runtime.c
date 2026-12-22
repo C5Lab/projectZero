@@ -64,7 +64,7 @@ bool wifi_security_runtime_start(wifi_security_runtime_t *r,
 {
     if (r == NULL || config == NULL || config->generation == 0 ||
         config->module < WIFI_SECURITY_MODULE_WPS_GUARD ||
-        config->module > WIFI_SECURITY_MODULE_DEAUTH_V2) return false;
+        config->module > WIFI_SECURITY_MODULE_DEFENSE) return false;
     enter(r);
     bool result = false;
     if (r->status.running) {
@@ -108,18 +108,12 @@ bool wifi_security_runtime_finish(wifi_security_runtime_t *r)
 {
     if (r == NULL) return false;
     enter(r);
-    bool result = !r->draining && r->queue_count == 0 && r->compact_count == 0 &&
+    bool result = !r->draining && r->queue_count == 0 &&
                   (!r->status.running || r->status.stopping);
     for (unsigned i = 0; i < WIFI_SECURITY_POOL_SLOTS; ++i)
         if (r->slot_state[i] != SLOT_FREE) result = false;
     if (result) {
         wipe(r->slots, sizeof(r->slots));
-        if (r->compact_events != NULL)
-            wipe(r->compact_events, WIFI_SHIELD_COMPACT_EVENT_CAPACITY * sizeof(*r->compact_events));
-        r->compact_events = NULL;
-        r->compact_consume = NULL;
-        r->compact_context = NULL;
-        r->compact_head = r->compact_deauth_count = 0;
         memset(&r->config, 0, sizeof(r->config));
         memset(r->queue, 0, sizeof(r->queue));
         r->queue_head = 0;
@@ -171,7 +165,7 @@ bool wifi_security_runtime_submit(wifi_security_runtime_t *r,
     }
     uint8_t index;
     if (!claim_locked(r, &index)) {
-        if (r->config.module == WIFI_SECURITY_MODULE_SHIELD) increment(&r->status.rx_drops);
+        increment(&r->status.rx_drops);
         leave(r);
         return false;
     }
@@ -188,83 +182,16 @@ bool wifi_security_runtime_submit(wifi_security_runtime_t *r,
     if (slot->truncated) increment(&r->status.truncated);
     if (r->queue_count == r->queue_capacity) {
         increment(&r->status.dropped_queue);
-        if (r->config.module == WIFI_SECURITY_MODULE_SHIELD) increment(&r->status.rx_drops);
+        increment(&r->status.rx_drops);
         release_locked(r, index);
         leave(r);
         return false;
     }
-    bool notify = r->queue_count == 0 && r->compact_count == 0;
+    bool notify = r->queue_count == 0;
     unsigned tail = (r->queue_head + r->queue_count) % WIFI_SECURITY_POOL_SLOTS;
     r->queue[tail] = index;
     ++r->queue_count;
     r->slot_state[index] = SLOT_QUEUED;
-    increment(&r->status.queued);
-    leave(r);
-    if (notify && r->hooks.notify != NULL) r->hooks.notify(r->hooks.context);
-    return true;
-}
-
-bool wifi_security_runtime_bind_compact(wifi_security_runtime_t *r,
-    wifi_shield_compact_event_t *storage,
-    wifi_security_compact_consume_fn consume, void *context)
-{
-    if (r == NULL) return false;
-    enter(r);
-    bool idle = !r->status.running && !r->draining && r->compact_count == 0;
-    if (idle) {
-        r->compact_events = storage;
-        r->compact_consume = consume;
-        r->compact_context = context;
-        r->compact_head = r->compact_deauth_count = 0;
-        if (storage != NULL)
-            memset(storage, 0, WIFI_SHIELD_COMPACT_EVENT_CAPACITY * sizeof(*storage));
-    }
-    leave(r);
-    return idle;
-}
-
-bool wifi_security_runtime_detach_compact(wifi_security_runtime_t *r)
-{
-    return wifi_security_runtime_bind_compact(r, NULL, NULL, NULL);
-}
-
-static bool compact_deauth(wifi_shield_compact_kind_t kind)
-{
-    return kind == WIFI_SHIELD_COMPACT_DEAUTH || kind == WIFI_SHIELD_COMPACT_DISASSOC;
-}
-
-bool wifi_security_runtime_submit_compact(wifi_security_runtime_t *r,
-    const wifi_shield_compact_event_t *event)
-{
-    if (r == NULL || event == NULL || event->length == 0 ||
-        event->length > WIFI_SHIELD_COMPACT_BYTES ||
-        event->kind < WIFI_SHIELD_COMPACT_DEAUTH ||
-        event->kind > WIFI_SHIELD_COMPACT_REASSOC) return false;
-    enter(r);
-    increment(&r->status.received);
-    if (event->generation == 0 || event->generation != r->last_generation) {
-        increment(&r->status.stale_generation);
-        leave(r);
-        return false;
-    }
-    if (!r->status.running || !r->callbacks_open || r->status.stopping ||
-        r->config.module != WIFI_SECURITY_MODULE_SHIELD) {
-        leave(r);
-        return false;
-    }
-    bool deauth = compact_deauth(event->kind);
-    if (r->compact_events == NULL || r->compact_count == WIFI_SHIELD_COMPACT_EVENT_CAPACITY ||
-        (deauth && r->compact_deauth_count == WIFI_SHIELD_DEAUTH_EVENT_CAPACITY)) {
-        increment(&r->status.dropped_queue);
-        increment(&r->status.rx_drops);
-        leave(r);
-        return false;
-    }
-    bool notify = r->queue_count == 0 && r->compact_count == 0;
-    unsigned tail = (r->compact_head + r->compact_count) % WIFI_SHIELD_COMPACT_EVENT_CAPACITY;
-    r->compact_events[tail] = *event;
-    ++r->compact_count;
-    if (deauth) ++r->compact_deauth_count;
     increment(&r->status.queued);
     leave(r);
     if (notify && r->hooks.notify != NULL) r->hooks.notify(r->hooks.context);
@@ -282,26 +209,7 @@ size_t wifi_security_runtime_drain_bounded(wifi_security_runtime_t *r,
     }
     r->draining = true;
     size_t released = 0;
-    bool prefer_compact = true;
-    while (released < max_records &&
-           (r->queue_count != 0 || r->compact_count != 0)) {
-        if (r->compact_count != 0 && (prefer_compact || r->queue_count == 0)) {
-            wifi_shield_compact_event_t event = r->compact_events[r->compact_head];
-            wipe(&r->compact_events[r->compact_head], sizeof(event));
-            r->compact_head = (r->compact_head + 1U) % WIFI_SHIELD_COMPACT_EVENT_CAPACITY;
-            --r->compact_count;
-            if (compact_deauth(event.kind)) --r->compact_deauth_count;
-            wifi_security_compact_consume_fn consume = r->compact_consume;
-            void *context = r->compact_context;
-            leave(r);
-            bool processed = consume != NULL && consume(context, &event);
-            wipe(&event, sizeof(event));
-            enter(r);
-            if (processed) increment(&r->status.processed);
-            ++released;
-            prefer_compact = false;
-            continue;
-        }
+    while (released < max_records && r->queue_count != 0) {
         uint8_t index = r->queue[r->queue_head];
         r->queue[r->queue_head] = 0;
         r->queue_head = (r->queue_head + 1U) % WIFI_SECURITY_POOL_SLOTS;
@@ -321,7 +229,6 @@ size_t wifi_security_runtime_drain_bounded(wifi_security_runtime_t *r,
         if (processed) increment(&r->status.processed);
         release_locked(r, index);
         ++released;
-        prefer_compact = true;
     }
     r->draining = false;
     leave(r);
@@ -548,7 +455,7 @@ static bool session_config_valid(const wifi_security_session_config_t *config)
     return config != NULL && config->validate != NULL && config->wipe != NULL &&
         config->uncertainty != NULL &&
         config->module >= WIFI_SECURITY_MODULE_WPS_GUARD &&
-        config->module <= WIFI_SECURITY_MODULE_DEAUTH_V2;
+        config->module <= WIFI_SECURITY_MODULE_DEFENSE;
 }
 
 wifi_security_session_result_t wifi_security_session_start_reserved(

@@ -23,6 +23,8 @@ const char *defense_source_name(defense_source_t source)
     case DEFENSE_SOURCE_WPS: return "wps";
     case DEFENSE_SOURCE_SAE: return "sae";
     case DEFENSE_SOURCE_TRUST: return "trust";
+    case DEFENSE_SOURCE_TWIN: return "twin";
+    case DEFENSE_SOURCE_PMKID: return "pmkid";
     default: return "unknown";
     }
 }
@@ -42,7 +44,10 @@ void defense_core_init(defense_core_t *core)
     if (core == NULL) return;
     memset(core, 0, sizeof(*core));
     wps_guard_core_init(&core->wps);
+    wifi_shield_wps_reset(&core->wps_wsc);
+    defense_wps_sequence_reset(&core->wps_sequence);
     sae_guard_core_init(&core->sae);
+    defense_sae_rate_reset(&core->sae_rate);
     wifi_trust_table_init(&core->trust_observed);
 }
 
@@ -62,6 +67,69 @@ void defense_core_get_status(const defense_core_t *core,
 static bool bssid_equal(const uint8_t a[6], const uint8_t b[6])
 {
     return memcmp(a, b, 6U) == 0;
+}
+
+static void note_alert(defense_core_t *core, const defense_alert_t *alert);
+
+bool defense_core_set_trusted(defense_core_t *core,
+                              const defense_target_t *targets, size_t count)
+{
+    if (core == NULL || (count != 0U && targets == NULL) ||
+        count > DEFENSE_TWIN_MAX) return false;
+    core->twin_trusted_count = 0U;
+    core->twin_reported_count = 0U;
+    for (size_t i = 0; i < count; ++i) {
+        defense_ssid_t ssid;
+        if (!defense_ssid_normalize(targets[i].ssid, targets[i].ssid_len,
+                                    &ssid)) continue;
+        size_t slot = core->twin_trusted_count++;
+        memcpy(core->twin_trusted[slot].bssid, targets[i].bssid, 6U);
+        core->twin_trusted[slot].ssid = ssid;
+    }
+    return true;
+}
+
+size_t defense_core_observe_twin(defense_core_t *core,
+                                 const uint8_t *frame, size_t frame_len,
+                                 uint8_t channel, uint64_t now_us,
+                                 defense_alert_t *out, size_t capacity)
+{
+    if (core == NULL || out == NULL || capacity == 0U) return 0U;
+    increment(&core->status.received);
+    if (frame == NULL || core->twin_trusted_count == 0U) return 0U;
+    sx_observation_t observation;
+    if (!sx_parse(frame, frame_len, &observation) ||
+        observation.source != SX_BEACON || !observation.ssid_present ||
+        !observation.complete) return 0U;
+    defense_ssid_t candidate;
+    if (!defense_ssid_normalize(observation.ssid, observation.ssid_len,
+                                &candidate)) return 0U;
+    for (size_t i = 0; i < core->twin_trusted_count; ++i)
+        if (bssid_equal(observation.bssid, core->twin_trusted[i].bssid))
+            return 0U;
+    for (size_t i = 0; i < core->twin_reported_count; ++i)
+        if (bssid_equal(observation.bssid, core->twin_reported[i]))
+            return 0U;
+    for (size_t i = 0; i < core->twin_trusted_count; ++i) {
+        if (!defense_ssid_similar(&core->twin_trusted[i].ssid, &candidate))
+            continue;
+        if (core->twin_reported_count == DEFENSE_TWIN_MAX) return 0U;
+        memcpy(core->twin_reported[core->twin_reported_count++],
+               observation.bssid, 6U);
+        defense_alert_t alert = {0};
+        alert.source = DEFENSE_SOURCE_TWIN;
+        alert.severity = DEFENSE_SEVERITY_WARN;
+        alert.alert = true;
+        alert.type = "evil_twin_suspect";
+        memcpy(alert.bssid, observation.bssid, 6U);
+        alert.channel = channel;
+        alert.count = 1U;
+        alert.timestamp_us = now_us;
+        note_alert(core, &alert);
+        out[0] = alert;
+        return 1U;
+    }
+    return 0U;
 }
 
 /* Deauth/disassoc rate tracker. Returns true when the per-BSSID window crosses
@@ -109,6 +177,54 @@ static void note_alert(defense_core_t *core, const defense_alert_t *alert)
     if (alert->source >= DEFENSE_SOURCE_COUNT) return;
     if (alert->alert) increment(&core->status.alerts[alert->source]);
     else increment(&core->status.events[alert->source]);
+}
+
+void defense_core_csa_verdict(defense_core_t *core,
+                              const defense_csa_result_t *result,
+                              defense_alert_t *out)
+{
+    if (core == NULL || result == NULL || out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    out->source = DEFENSE_SOURCE_CSA;
+    out->alert = result->kind == DEFENSE_CSA_REDIRECT_EMPTY;
+    out->severity = out->alert ? DEFENSE_SEVERITY_ALERT :
+                    result->kind == DEFENSE_CSA_UNVERIFIED ?
+                    DEFENSE_SEVERITY_WARN : DEFENSE_SEVERITY_INFO;
+    out->type = result->kind == DEFENSE_CSA_REDIRECT_EMPTY ?
+                "csa_redirect_empty" :
+                result->kind == DEFENSE_CSA_TARGET_SEEN ?
+                "csa_target_seen" : "csa_unverified";
+    memcpy(out->bssid, result->bssid, 6U);
+    out->channel = result->target_channel;
+    out->timestamp_us = result->timestamp_us;
+    out->coverage_known = true;
+    out->listen_ms = result->listen_ms;
+    out->rx_drops = result->rx_drops;
+    note_alert(core, out);
+}
+
+void defense_core_pmkid_verdict(defense_core_t *core,
+                                const defense_pmkid_result_t *result,
+                                defense_alert_t *out)
+{
+    if (core == NULL || result == NULL || out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    out->source = DEFENSE_SOURCE_PMKID;
+    out->alert = result->kind == DEFENSE_PMKID_HALF_HANDSHAKE;
+    out->severity = out->alert ? DEFENSE_SEVERITY_WARN :
+                    result->kind == DEFENSE_PMKID_UNVERIFIED ?
+                    DEFENSE_SEVERITY_WARN : DEFENSE_SEVERITY_INFO;
+    out->type = result->kind == DEFENSE_PMKID_HALF_HANDSHAKE ?
+                "pmkid_half_handshake" :
+                result->kind == DEFENSE_PMKID_M2_SEEN ?
+                "pmkid_m2_seen" : "pmkid_unverified";
+    memcpy(out->bssid, result->bssid, 6U);
+    out->channel = result->channel;
+    out->timestamp_us = result->timestamp_us;
+    out->coverage_known = true;
+    out->listen_ms = result->listen_ms;
+    out->rx_drops = result->rx_drops;
+    note_alert(core, out);
 }
 
 size_t defense_core_observe(defense_core_t *core,
@@ -164,6 +280,30 @@ size_t defense_core_observe(defense_core_t *core,
             note_alert(core, &alert);
             out[produced++] = alert;
         }
+        if ((reason == WPS_GUARD_NONE || reason == WPS_GUARD_COMPLETE) &&
+            produced < capacity) {
+            const uint8_t *payload = NULL;
+            size_t payload_len = 0U;
+            if (wps_guard_payload_view(decoded, &fragment, &payload,
+                                       &payload_len)) {
+                wifi_shield_wps_message_t message = wifi_shield_wps_observe(
+                    &core->wps_wsc, &fragment, payload, payload_len);
+                if (defense_wps_sequence_observe(&core->wps_sequence,
+                                                  &fragment, message)) {
+                    defense_alert_t alert = {0};
+                    alert.source = DEFENSE_SOURCE_WPS;
+                    alert.severity = DEFENSE_SEVERITY_WARN;
+                    alert.alert = true;
+                    alert.type = "wps_pin_brute_suspect";
+                    memcpy(alert.bssid, fragment.bssid, 6U);
+                    alert.channel = channel;
+                    alert.count = DEFENSE_WPS_FAILURE_THRESHOLD;
+                    alert.timestamp_us = now_us;
+                    note_alert(core, &alert);
+                    out[produced++] = alert;
+                }
+            }
+        }
     }
 
     /* SAE authentication forensics. */
@@ -194,6 +334,27 @@ size_t defense_core_observe(defense_core_t *core,
                 note_alert(core, &alert);
                 out[produced++] = alert;
             }
+        }
+        uint32_t commit_rate = 0U, token_rate = 0U;
+        defense_sae_rate_kind_t rate_kind = defense_sae_rate_observe(
+            &core->sae_rate, &sae_obs, &commit_rate, &token_rate);
+        if (commit_rate != 0U) core->status.sae_commit_ps_x10 = commit_rate;
+        if (token_rate != 0U) core->status.sae_token_ps_x10 = token_rate;
+        if (rate_kind != DEFENSE_SAE_RATE_NONE && produced < capacity) {
+            defense_alert_t alert = {0};
+            alert.source = DEFENSE_SOURCE_SAE;
+            alert.severity = DEFENSE_SEVERITY_WARN;
+            alert.alert = true;
+            alert.type = rate_kind == DEFENSE_SAE_COMMIT_FLOOD ?
+                         "sae_commit_flood" : "sae_token_burst_suspect";
+            memcpy(alert.bssid, sae_obs.bssid, 6U);
+            alert.channel = channel;
+            alert.count = rate_kind == DEFENSE_SAE_COMMIT_FLOOD ?
+                          core->status.sae_commit_ps_x10 :
+                          core->status.sae_token_ps_x10;
+            alert.timestamp_us = now_us;
+            note_alert(core, &alert);
+            out[produced++] = alert;
         }
     }
 
@@ -277,6 +438,8 @@ size_t defense_core_expire(defense_core_t *core, uint64_t now_us,
 {
     if (core == NULL) return 0U;
     (void)sae_guard_expire(&core->sae, now_us);
+    (void)wifi_shield_wps_expire(&core->wps_wsc, now_us);
+    defense_wps_sequence_expire(&core->wps_sequence, now_us);
     for (size_t i = 0; i < DEFENSE_DEAUTH_SLOTS; ++i) {
         if (core->deauth[i].used &&
             now_us - core->deauth[i].window_start_us >=
@@ -320,14 +483,25 @@ int defense_format_line(char *out, size_t capacity, const defense_alert_t *alert
     int written = snprintf(
         out, capacity,
         "[DEFENSE] %s SOURCE=%s TYPE=%s "
-        "BSSID=%02X:%02X:%02X:%02X:%02X:%02X CH=%u SEVERITY=%s\r\n",
+        "BSSID=%02X:%02X:%02X:%02X:%02X:%02X CH=%u SEVERITY=%s",
         alert->alert ? "ALERT" : "EVENT",
         defense_source_name(alert->source), alert->type,
         alert->bssid[0], alert->bssid[1], alert->bssid[2],
         alert->bssid[3], alert->bssid[4], alert->bssid[5],
         (unsigned)alert->channel, defense_severity_name(alert->severity));
     if (written <= 0 || (size_t)written >= capacity) return 0;
-    return written;
+    size_t used = (size_t)written;
+    if (alert->coverage_known) {
+        written = snprintf(out + used, capacity - used,
+                           " LISTEN_MS=%u RX_DROPS=%u",
+                           (unsigned)alert->listen_ms,
+                           (unsigned)alert->rx_drops);
+        if (written <= 0 || (size_t)written >= capacity - used) return 0;
+        used += (size_t)written;
+    }
+    if (capacity - used < 3U) return 0;
+    memcpy(out + used, "\r\n", 3U);
+    return (int)(used + 2U);
 }
 
 int defense_format_status(char *out, size_t capacity,
@@ -337,8 +511,10 @@ int defense_format_status(char *out, size_t capacity,
     int written = snprintf(
         out, capacity,
         "[DEFENSE] STATUS RUNNING=%u STOPPING=%u RX=%u FILTERED=%u "
-        "DEAUTH=%u/%u CSA=%u/%u WPS=%u/%u SAE=%u/%u TRUST=%u/%u "
-        "RX_DROPS=%u OUTPUT_FAIL=%u\r\n",
+        "DEAUTH=%u/%u CSA=%u/%u WPS=%u/%u SAE=%u/%u TRUST=%u/%u TWIN=%u/%u PMKID=%u/%u "
+        "SAE_COMMIT_PS_X10=%u SAE_TOKEN_PS_X10=%u "
+        "RX_DROPS=%u OUTPUT_FAIL=%u CHANNELS=%u DWELL_MS=%u CH=%u TUNE_FAIL=%u "
+        "TX_ATTEMPTS=%u TX_ACCEPTED=%u TX_FAILED=%u\r\n",
         status->running ? 1U : 0U, status->stopping ? 1U : 0U,
         (unsigned)status->received, (unsigned)status->filtered,
         (unsigned)status->alerts[DEFENSE_SOURCE_DEAUTH],
@@ -351,7 +527,18 @@ int defense_format_status(char *out, size_t capacity,
         (unsigned)status->events[DEFENSE_SOURCE_SAE],
         (unsigned)status->alerts[DEFENSE_SOURCE_TRUST],
         (unsigned)status->events[DEFENSE_SOURCE_TRUST],
-        (unsigned)status->rx_drops, (unsigned)status->output_failures);
+        (unsigned)status->alerts[DEFENSE_SOURCE_TWIN],
+        (unsigned)status->events[DEFENSE_SOURCE_TWIN],
+        (unsigned)status->alerts[DEFENSE_SOURCE_PMKID],
+        (unsigned)status->events[DEFENSE_SOURCE_PMKID],
+        (unsigned)status->sae_commit_ps_x10,
+        (unsigned)status->sae_token_ps_x10,
+        (unsigned)status->rx_drops, (unsigned)status->output_failures,
+        (unsigned)status->hop_channels, (unsigned)status->dwell_ms,
+        (unsigned)status->current_channel, (unsigned)status->tune_failures,
+        (unsigned)status->decoy_tx_attempts,
+        (unsigned)status->decoy_tx_accepted,
+        (unsigned)status->decoy_tx_failed);
     if (written <= 0 || (size_t)written >= capacity) return 0;
     return written;
 }

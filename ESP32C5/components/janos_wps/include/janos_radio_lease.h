@@ -15,7 +15,7 @@ typedef enum {
     JANOS_RADIO_OWNER_ANALYZER,
     JANOS_RADIO_OWNER_WPS,
     JANOS_RADIO_OWNER_LEGACY,
-    JANOS_RADIO_OWNER_DEFENCE,
+    JANOS_RADIO_OWNER_RESERVED_4, /* retired v2 owner; value is not reusable */
     JANOS_RADIO_OWNER_SECURITY_MONITOR,
     JANOS_RADIO_OWNER_SHIELD,
 } janos_radio_owner_t;

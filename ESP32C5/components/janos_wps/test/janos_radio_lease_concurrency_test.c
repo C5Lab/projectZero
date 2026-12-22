@@ -157,10 +157,8 @@ int main(void)
         {security_monitor_owner, JANOS_RADIO_OWNER_ANALYZER},
         {security_monitor_owner, JANOS_RADIO_OWNER_WPS},
         {security_monitor_owner, JANOS_RADIO_OWNER_LEGACY},
-        {security_monitor_owner, JANOS_RADIO_OWNER_DEFENCE},
         {JANOS_RADIO_OWNER_ANALYZER, JANOS_RADIO_OWNER_WPS},
         {JANOS_RADIO_OWNER_LEGACY, JANOS_RADIO_OWNER_WPS},
-        {JANOS_RADIO_OWNER_DEFENCE, JANOS_RADIO_OWNER_WPS},
     };
     for (unsigned iteration = 0; iteration < ITERATIONS; ++iteration) {
         const unsigned pair = iteration %

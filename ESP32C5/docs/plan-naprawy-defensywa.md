@@ -17,9 +17,9 @@ alert.** Aktywne kontrdziałania są opcjonalne i uzbrajane jawną flagą.
 - Usunąć infrastrukturę, która nie wpływa na decyzję „czy ktoś mnie atakuje":
   korelator kampanii, AP Health, dziennik SD, warstwę „profilu" Shield,
   zdublowany stan `QUARANTINED`.
-- Dodać brakujące detekcje z listy (evil twin po SSID, pixie dust, flood SAE,
-  niepełny PMKID, weryfikacja pustego kanału po CSA) oraz aktywne kontry
-  (auto-wabik na polującego handszejkera, zalanie formularza evil-twina).
+- Dodać brakujące detekcje z listy (evil twin po SSID, powtarzane niepowodzenia WPS, flood SAE,
+  niepełny PMKID, weryfikacja pustego kanału po CSA) oraz ograniczony wabik
+  uzbrajany jawnym `--only ... --active`.
 
 ## 2. Docelowa architektura
 
@@ -33,12 +33,11 @@ flowchart TD
     det --> csa["csa + weryfikacja pustego kanalu"]
     det --> twin["evil twin (fuzzy SSID)"]
     det --> sae["sae flood / dragon drain"]
-    det --> wps["wps pixie / PIN brute"]
+    det --> wps["WPS PIN failure suspect"]
     det --> pmkid["niepelny PMKID (M1)"]
     det --> alerts["jeden drukarz [DEFENSE] ALERT/EVENT"]
     hop["menedzer hoppingu kanalow"] --> csa
     active["--active: kontrdzialania"] --> decoy["auto-wabik (kadencja deauth + PMKID)"]
-    active --> flood["flood formularza evil-twina"]
 ```
 
 **Zachowujemy i wykorzystujemy czyste rdzenie (to jest dobra część kodu):**
@@ -50,7 +49,7 @@ flowchart TD
 [wifi_trust_core.c](../main/wifi_trust_core.c) (diff baseline),
 [deauth_target_core.c](../main/deauth_target_core.c) (filtr `--only`),
 [wpa_decoy.c](../main/wpa_decoy.c),
-[deauth_defence_core.c](../main/deauth_defence_core.c) (po odchudzeniu).
+[defense_decoy.c](../main/defense_decoy.c) (ograniczona kadencja).
 
 **Pozostają osobne, bez zmian architektury** (są już samodzielne i proste):
 `deauth_detector`, `start_antisurveillance`/`set_antisurv_sensitivity` (BLE
@@ -66,7 +65,7 @@ defense stop
 
 - Bez `--only` nasłuchuje wszystkich BSSID na hoppingu; z `--only` filtruje do
   wybranych celów (reuse [deauth_target_core.c](../main/deauth_target_core.c)).
-- `--active` uzbraja kontrdziałania (sekcja 5). Domyślnie czysto pasywnie.
+- `--active` wymaga `--only` i uzbraja jedynie wabik z sekcji 5. Domyślnie czysto pasywnie.
 - Wyjście płaskie i jednolite: `[DEFENSE] ALERT|EVENT SOURCE=<...> TYPE=<...>
   BSSID=<...> CH=<...> SEVERITY=<...>` — bez korelatora, bez poziomów kampanii.
 - `status` drukuje liczniki na źródło + stan sesji (właściciel radia,
@@ -80,8 +79,8 @@ defense stop
 | 2 | CSA + pusty kanał | parser jest, weryfikacji brak | Dodać pasywną weryfikację: po CSA dla celu nasłuchać `TO` przez ~3 interwały Beacon; jeśli BSSID **niesłyszany na `TO`** → alert `csa_redirect_empty`. |
 | 3 | Evil twin (fuzzy SSID) | brak (tylko BSSID → `new_bssid` info) | Nowy `evil_twin_core`: porównanie SSID do zaufanych z baseline z **trymowaniem spacji, usuwaniem znaków zero-width/niewidocznych, Levenshtein‑1**; ~zgodny SSID + inny BSSID → `evil_twin_suspect`. |
 | 4 | SAE flood / dragon drain | częściowo (`unconfirmed_commits≥8`) | Dodać metrykę **Commit/s per BSSID** → `sae_commit_flood`; flagować **storm tokenów anti-clogging** po tempie. Uprościć resztę progów. |
-| 5 | WPS pixie dust / PIN brute | brak (tylko koperta EAPOL) | Nowy rdzeń czytający **typ wiadomości WSC** (reuse `message_type()` z [wifi_shield_wps.c](../main/wifi_shield_wps.c)); śledzić sekwencję M1→M4 i **powtarzane NACK/M4** per (BSSID,STA) → `wps_pin_brute` / `wps_pixie_suspect`. |
-| 6 | Niepełny PMKID | brak jak opisano (tylko auth→assoc) | Czytać **EAPOL‑M1 z RSN PMKID** (reuse `parse_rsn` z [pmkid_parser.c](../main/pmkid_parser.c)); M1‑PMKID bez M2 w oknie → `pmkid_half_handshake`. Zastępuje heurystykę `pmkid_probe_detector`. |
+| 5 | WPS: powtarzane niepowodzenia PIN | WSC parser dostępny | Zachować parser typu wiadomości WSC z [wifi_shield_wps.c](../main/wifi_shield_wps.c); korelować kompletne M1→M4→NACK per (BSSID,STA) i zgłaszać `wps_pin_brute_suspect`. Sama sekwencja nie daje wiarygodnego sygnału Pixie Dust; `wps_pixie_suspect` odłożono do osobnej analizy nonce z odrębnych sesji. |
+| 6 | Niepełny PMKID | zaimplementowano w D08 | Czytać **EAPOL‑M1 z PMKID** przez publiczne `pmkid_parse_frame()` z [pmkid_parser.c](../main/pmkid_parser.c); M1 bez M2 daje `pmkid_half_handshake` tylko po ciągłym nasłuchu bez strat RX. Heurystyka `pmkid_probe_detector` nie bierze udziału w `defense`. |
 
 Każdy detektor: pure-function rdzeń + wpięcie w jeden callback sesji. Brak
 nowych zadań/kolejek.
@@ -90,8 +89,7 @@ nowych zadań/kolejek.
 
 | Moduł | Reguła wyzwolenia | Działanie |
 | --- | --- | --- |
-| Auto-wabik handszejkera | **Kadencja** powtarzanego deauth (N ramek rozłożonych w czasie, nie one‑shot) **skorelowana** z PMKID/M1 solicitacją dla tego samego BSSID → „poluje handszejker/Octo" | Nadawać wabik M1/M2 (+PMKID M1) w odstępach, żeby zaśmiecić przechwyt atakującego. Reuse [wpa_decoy.c](../main/wpa_decoy.c); **odchudzić** [deauth_defence_core.c](../main/deauth_defence_core.c) z 6‑stanowej maszyny i 192 slotów tłumienia do: tracker kadencji per BSSID + cooldown. |
-| Flood formularza evil-twina | Potwierdzony `evil_twin_suspect` **i** `--active` | Połączyć się z portalem rogue AP i w pętli POST‑ować śmieci do formularza, by przeciążyć ESP32 atakującego (payload „na kokosa"). Nowy moduł na `esp_http_client`; celowany wyłącznie w wykryty rogue BSSID. |
+| Auto-wabik handszejkera | Trzy deauth w odstępach 1–5 s i odebrany PMKID/M1 z tego samego BSSID w 5 s; jawne `--only ... --active`, WPA2-PSK/CCMP, zgodny kanał i lease | Co najwyżej dwie próby syntetycznego PMKID-M1 na sesję, cooldown 60 s. [defense_decoy.c](../main/defense_decoy.c) zastępuje w firmware rozbudowany stary rdzeń; [wpa_decoy.c](../main/wpa_decoy.c) buduje ramkę. Akceptacja TX przez sterownik nie dowodzi transmisji ani skutku. |
 
 Auto-fire **nigdy** bez `--active`. Korelacja „powtarzany deauth + PMKID" jest
 warunkiem koniecznym wabika — pojedynczy deauth nie strzela.
@@ -130,7 +128,7 @@ Nowe testy:
 - CSA pusty kanał: symulowany zegar + nasłuch dwóch kanałów (potwierdzony vs
   niepotwierdzony vs obcy BSSID na `TO`).
 - SAE flood: tempo Commit/s → `sae_commit_flood`; storm anti‑clogging.
-- WPS pixie/brute: sekwencja typów M1..M4, powtarzane NACK/M4.
+- WPS: kompletne M1..M4 z NACK, odrzucenie retransmisji i powtarzane niepowodzenia; bez diagnozy Pixie Dust z samych typów WSC.
 - PMKID: M1 z PMKID bez M2 → `pmkid_half_handshake`.
 - Defence: kadencja (powtarzany deauth + PMKID → wabik; pojedynczy deauth → brak).
 
@@ -141,18 +139,64 @@ Nowe testy:
    (deauth, csa, wps_guard, sae_guard, trust diff). Usunąć warstwę profilu.
 2. **Uproszczenia/usunięcia** z sekcji 6 (AP Health, kampania, dziennik, martwy
    kod, QUARANTINED). Zaktualizować testy admission.
-3. **Nowe detektory**: evil twin fuzzy, CSA pusty kanał, SAE flood, WPS pixie,
+3. **Nowe detektory**: evil twin fuzzy, CSA pusty kanał, SAE flood, powtarzane niepowodzenia WPS,
    niepełny PMKID — każdy jako `*_core.c` + testy hostowe.
-4. **Aktywne kontry** za `--active`: odchudzić `deauth_defence_core`, dodać
-   tracker kadencji i korelację z PMKID; nowy moduł floodu formularza.
+4. **Aktywna kontra** za `--only ... --active`: tracker kadencji i korelacja
+   z PMKID dla limitowanego wabika. Akcja portalowa jest wyłączona decyzją D10.
 5. **Dokumentacja**: zaktualizować [komendy-defensywne-janos.md](komendy-defensywne-janos.md)
    do nowej powierzchni `defense`.
+
+Szczegółowe, osobno weryfikowane kroki wykonania są w
+[planach defensywy](defense-plans/README.md).
 
 ## 9. Ryzyka
 
 - **UI Tab5/Cardputer** (skille `janos`/`subghz`/`nfc`) mogą wołać stare komendy
   po UART — nowa powierzchnia `defense` wymaga aktualizacji tych klientów.
-- **Aktywne kontry** nadają ramki/HTTP — tylko za `--active`, celowane w wykryty
-  BSSID; wymagają prób na własnym sprzęcie.
+- **Aktywny wabik** może nadawać ramkę tylko za `--only ... --active`, do
+  wybranego BSSID; wymaga osobnego testu na własnym sprzęcie.
 - **Pixie dust/nonce** pasywnie jest ograniczony: realny sygnał to sekwencja
   typów WSC i powtarzane porażki PIN, nie entropia nonce.
+
+## 10. Wnioski z przeglądu ECC przed implementacją
+
+- **Domknąć etap 1 przed etapem 2.** `WIFI_SECURITY_MODULE_DEFENSE` jest po
+  `DEAUTH_V2` w enumie, lecz oba walidatory `wifi_security_runtime.c` dopuszczają
+  najwyżej `DEAUTH_V2`. Obecna ścieżka `defense start` jest więc statycznie
+  blokowana. Naprawić oba warunki i przetestować udany start; globalne `stop`
+  musi wywołać `defense_stop()` przed naruszeniem callbacku lub kanału radia.
+- **Ustalić rzeczywiste pokrycie kanałów.** Bez `--only` obecny start wymaga
+  wcześniejszego skanu i hopuje jedynie po kanałach jego AP. Dla obietnicy z
+  sekcji 3 potrzebny jest start bez skanu i jawny zestaw dozwolonych kanałów.
+  Stan `status` powinien pokazać ograniczenia czasu nasłuchu i błędy tune.
+- **Rozbić usuwanie Shield.** Najpierw oddzielić stary `deauth_detector` od
+  nieosiągalnego v2, potem usunąć profil i osobne produkty, następnie AP Health,
+  kampanię i dziennik. Zachować rdzenie używane przez `defense` i stan
+  `QUARANTINED` na lease. Każda część ma własne testy i kontrolę builda.
+- **Doprecyzować dowód dla detektorów.** `--only` musi przepuścić obcy BSSID
+  potrzebny do porównania SSID evil twina; zaufany baseline nie może powstawać
+  automatycznie z pierwszego beacona. Brak beacona po CSA i brak M2 po M1
+  wymagają potwierdzonego okna nasłuchu bez strat RX, inaczej wynik jest
+  niepewny. Powtarzane WSC NACK/M4 nie potwierdzają Pixie Dust.
+- **Użyć właściwego parsera PMKID.** `parse_rsn()` w `pmkid_parser.c` jest
+  prywatne i służy RSN IE; publiczne `pmkid_parse_frame()` już rozpoznaje PMKID
+  w EAPOL. WPS `message_type()` jest prywatne w `wifi_shield_wps.c`, więc jego
+  ponowne użycie wymaga zachowania lub wydzielenia parsera.
+- **Oddzielić podejrzenie od aktywnej akcji.** `evil_twin_suspect` z samego SSID
+  nie potwierdza tożsamości AP. Akcja portalowa wymaga odrębnej decyzji o
+  identyfikacji celu i sprawdzenia powrotu do pasywnej sesji na własnym AP;
+  bez tych warunków nie uruchamiać jej automatycznie. Wabik także wymaga
+  kadencji deauth, PMKID/M1 dla tego samego BSSID, `--active` i limitu emisji.
+- **Zamknąć kontrakty i dowody.** Każdy krok ma podane testy hostowe i kryterium
+  końca w [planach wykonawczych](defense-plans/README.md). Build firmware,
+  działanie na ESP32-C5, emisja RF oraz migracje Tab5/Cardputer są osobnymi
+  wynikami weryfikacji; status ma je rozróżniać.
+
+## 11. Decyzja D10 o akcji portalowej (22.12.2026)
+
+Akcja portalowa została wyłączona z zakresu wykonania. `evil_twin_suspect`
+wynika z podobieństwa SSID i obcego BSSID, więc nie identyfikuje właściciela
+ani intencji AP. Nie ma testu na własnym AP potwierdzającego połączenie STA,
+odzyskanie pasywnej sesji i lease po powrocie. Wymagania D10b nie są spełnione;
+nie dodano połączeń ani żądań HTTP do obcych AP. Ewentualny powrót do D10b
+wymaga osobnego kryterium identyfikacji i pomiaru na własnym sprzęcie.

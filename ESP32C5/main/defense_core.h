@@ -13,18 +13,25 @@
  * sink. The core is caller-serialized caller-owned storage. */
 
 #include "csa_detector_core.h"
+#include "defense_csa.h"
+#include "defense_evil_twin.h"
+#include "defense_target.h"
+#include "defense_sae_rate.h"
+#include "defense_wps_sequence.h"
+#include "defense_pmkid.h"
 #include "sae_guard_core.h"
 #include "wifi_security_frame.h"
 #include "wifi_trust_core.h"
 #include "wps_guard_core.h"
 
-#define DEFENSE_LINE_MAX 256U
+#define DEFENSE_LINE_MAX 512U
 #define DEFENSE_DEAUTH_SLOTS 16U
 /* Deauth/disassoc frames per BSSID within this window raise a flood ALERT. */
 #define DEFENSE_DEAUTH_WINDOW_US UINT64_C(10000000)
 #define DEFENSE_DEAUTH_FLOOD_THRESHOLD 3U
 /* Trust baseline: how many profiles we retain from the passive warm-up. */
 #define DEFENSE_TRUST_BASELINE_MAX 64U
+#define DEFENSE_TWIN_MAX 64U
 
 /* Which detector produced an alert/event line. SOURCE= token in the output. */
 typedef enum {
@@ -33,6 +40,8 @@ typedef enum {
     DEFENSE_SOURCE_WPS,
     DEFENSE_SOURCE_SAE,
     DEFENSE_SOURCE_TRUST,
+    DEFENSE_SOURCE_TWIN,
+    DEFENSE_SOURCE_PMKID,
     DEFENSE_SOURCE_COUNT
 } defense_source_t;
 
@@ -55,6 +64,8 @@ typedef struct {
     uint8_t channel;
     uint32_t count;
     uint64_t timestamp_us;
+    bool coverage_known;
+    uint32_t listen_ms, rx_drops;
 } defense_alert_t;
 
 /* Per-source saturating counters for `defense status`. */
@@ -65,6 +76,12 @@ typedef struct {
     uint32_t events[DEFENSE_SOURCE_COUNT];
     uint32_t rx_drops;
     uint32_t output_failures;
+    uint32_t tune_failures;
+    uint32_t sae_commit_ps_x10, sae_token_ps_x10;
+    uint32_t decoy_tx_attempts, decoy_tx_accepted, decoy_tx_failed;
+    uint32_t dwell_ms;
+    uint8_t hop_channels;
+    uint8_t current_channel;
     bool running;
     bool stopping;
 } defense_status_t;
@@ -72,7 +89,10 @@ typedef struct {
 /* Caller-owned, caller-serialized. Holds the detector cores plus counters. */
 typedef struct {
     wps_guard_core_t wps;
+    wifi_shield_wps_table_t wps_wsc;
+    defense_wps_sequence_t wps_sequence;
     sae_guard_core_t sae;
+    defense_sae_rate_t sae_rate;
     csa_rate_limit_t csa_rate;
     /* Deauth/disassoc rate per BSSID, compact fixed table. */
     struct {
@@ -86,6 +106,13 @@ typedef struct {
     wifi_trust_observe_workspace_t trust_workspace;
     wifi_trust_profile_t trust_baseline[DEFENSE_TRUST_BASELINE_MAX];
     size_t trust_baseline_count;
+    struct {
+        uint8_t bssid[6];
+        defense_ssid_t ssid;
+    } twin_trusted[DEFENSE_TWIN_MAX];
+    size_t twin_trusted_count;
+    uint8_t twin_reported[DEFENSE_TWIN_MAX][6];
+    size_t twin_reported_count;
     defense_status_t status;
 } defense_core_t;
 
@@ -93,6 +120,22 @@ void defense_core_init(defense_core_t *core);
 void defense_core_reset(defense_core_t *core);
 void defense_core_get_status(const defense_core_t *core,
                              defense_status_t *status);
+/* Only explicit --only selections populate this list. The first observed
+ * beacon can never silently become a trusted SSID. Invalid names are skipped. */
+bool defense_core_set_trusted(defense_core_t *core,
+                              const defense_target_t *targets, size_t count);
+/* Foreign --only beacons reach this classifier without entering the other
+ * detectors. Returns at most one suspicion alert. */
+size_t defense_core_observe_twin(defense_core_t *core,
+                                 const uint8_t *frame, size_t frame_len,
+                                 uint8_t channel, uint64_t now_us,
+                                 defense_alert_t *out, size_t capacity);
+void defense_core_csa_verdict(defense_core_t *core,
+                              const defense_csa_result_t *result,
+                              defense_alert_t *out);
+void defense_core_pmkid_verdict(defense_core_t *core,
+                                const defense_pmkid_result_t *result,
+                                defense_alert_t *out);
 
 /* Classify one decoded frame against every detector. Borrowed views (frame
  * bytes, decoded) are valid only for this call. At most `capacity` alerts are

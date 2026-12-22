@@ -14,7 +14,7 @@ static void shield_owner_lifecycle(void)
                    JANOS_RADIO_OWNER_ANALYZER == 1 &&
                    JANOS_RADIO_OWNER_WPS == 2 &&
                    JANOS_RADIO_OWNER_LEGACY == 3 &&
-                   JANOS_RADIO_OWNER_DEFENCE == 4 &&
+                   JANOS_RADIO_OWNER_RESERVED_4 == 4 &&
                    JANOS_RADIO_OWNER_SECURITY_MONITOR == 5 &&
                    JANOS_RADIO_OWNER_SHIELD == 6,
                    "Existing owner values are a compatibility contract");
@@ -31,7 +31,7 @@ static void shield_owner_lifecycle(void)
     assert(janos_radio_lease_accept_callback(&lease, SHIELD_OWNER, old_generation));
     const janos_radio_owner_t contenders[] = {
         JANOS_RADIO_OWNER_ANALYZER, JANOS_RADIO_OWNER_WPS,
-        JANOS_RADIO_OWNER_LEGACY, JANOS_RADIO_OWNER_DEFENCE,
+        JANOS_RADIO_OWNER_LEGACY,
         JANOS_RADIO_OWNER_SECURITY_MONITOR, SHIELD_OWNER,
     };
     for (size_t i = 0; i < sizeof(contenders) / sizeof(contenders[0]); ++i)
@@ -217,53 +217,8 @@ int main(void)
                                      NULL) == JANOS_RADIO_LEASE_EXHAUSTED);
 
     janos_radio_lease_init(&lease);
-    uint32_t defence_generation = 0U;
-    assert(janos_radio_lease_acquire(&lease, JANOS_RADIO_OWNER_DEFENCE,
-                                     &defence_generation) ==
-           JANOS_RADIO_LEASE_OK);
-    assert(defence_generation != 0U);
-    snapshot = janos_radio_lease_snapshot(&lease);
-    assert(snapshot.owner == JANOS_RADIO_OWNER_DEFENCE);
-    assert(snapshot.state == JANOS_RADIO_LEASE_PREPARING);
-    assert(janos_radio_lease_acquire(&lease, JANOS_RADIO_OWNER_WPS, NULL) ==
-           JANOS_RADIO_LEASE_BUSY);
-    assert(janos_radio_lease_acquire(&lease, JANOS_RADIO_OWNER_ANALYZER,
-                                     NULL) == JANOS_RADIO_LEASE_BUSY);
-    assert(janos_radio_lease_acquire(&lease, JANOS_RADIO_OWNER_LEGACY,
-                                     NULL) == JANOS_RADIO_LEASE_BUSY);
-    assert(janos_radio_lease_mark_running(&lease, JANOS_RADIO_OWNER_DEFENCE,
-                                          defence_generation));
-    assert(janos_radio_lease_accept_callback(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation));
-    assert(!janos_radio_lease_request_cancel(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation + 1U));
-    assert(!janos_radio_lease_begin_cleanup(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation + 1U));
-    assert(janos_radio_lease_request_cancel(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation));
-    assert(janos_radio_lease_begin_cleanup(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation));
-    assert(janos_radio_lease_finish_cleanup(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation, true));
-    assert(!janos_radio_lease_finish_cleanup(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation, true));
-    snapshot = janos_radio_lease_snapshot(&lease);
-    assert(snapshot.owner == JANOS_RADIO_OWNER_NONE);
-    assert(snapshot.state == JANOS_RADIO_LEASE_IDLE);
-
-    assert(janos_radio_lease_acquire(&lease, JANOS_RADIO_OWNER_DEFENCE,
-                                     &defence_generation) ==
-           JANOS_RADIO_LEASE_OK);
-    assert(janos_radio_lease_mark_running(&lease, JANOS_RADIO_OWNER_DEFENCE,
-                                          defence_generation));
-    assert(janos_radio_lease_begin_cleanup(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation));
-    assert(!janos_radio_lease_finish_cleanup(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation, false));
-    assert(janos_radio_lease_begin_cleanup(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation));
-    assert(janos_radio_lease_finish_cleanup(
-        &lease, JANOS_RADIO_OWNER_DEFENCE, defence_generation, true));
+    assert(janos_radio_lease_acquire(&lease, JANOS_RADIO_OWNER_RESERVED_4, NULL) ==
+           JANOS_RADIO_LEASE_INVALID);
 
     const janos_radio_owner_t security_monitor_owner =
         JANOS_RADIO_OWNER_SECURITY_MONITOR;
@@ -282,7 +237,7 @@ int main(void)
         &lease, security_monitor_owner, security_generation));
     const janos_radio_owner_t other_owners[] = {
         JANOS_RADIO_OWNER_ANALYZER, JANOS_RADIO_OWNER_WPS,
-        JANOS_RADIO_OWNER_LEGACY, JANOS_RADIO_OWNER_DEFENCE,
+        JANOS_RADIO_OWNER_LEGACY,
     };
     for (unsigned i = 0; i < sizeof(other_owners) / sizeof(other_owners[0]); ++i) {
         assert(janos_radio_lease_acquire(&lease, other_owners[i], NULL) ==
