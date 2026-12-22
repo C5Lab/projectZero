@@ -137,6 +137,7 @@
 #include "wifi_shield_journal_platform.h"
 #include "wps_guard.h"
 #include "sae_guard.h"
+#include "defense.h"
 #include "wifi_trust.h"
 #include "wifi_trust_deadline.h"
 #include "client_isolation_command.h"
@@ -5247,6 +5248,208 @@ static const wps_guard_output_hooks_t wps_guard_output_hooks = {
     .idle = wps_guard_output_idle,
 };
 
+/* ===== defense (unified passive monitor) platform glue =====
+ * Reuses the shared security_platform foundation: one lease, one worker, one
+ * promiscuous callback. The output path mirrors wps_guard: a dedicated PSRAM
+ * queue plus publisher task so RX never blocks on UART. */
+static portMUX_TYPE defense_state_lock = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t defense_output_mutex_storage;
+static SemaphoreHandle_t defense_output_mutex = NULL;
+#define DEFENSE_OUTPUT_QUEUE_DEPTH 16U
+#define DEFENSE_OUTPUT_TASK_STACK_DEPTH (4096U / sizeof(StackType_t))
+typedef struct {
+    uint16_t length;
+    char bytes[DEFENSE_LINE_MAX];
+} defense_output_record_t;
+static StaticQueue_t defense_output_queue_storage;
+static uint8_t *defense_output_queue_buffer;
+static QueueHandle_t defense_output_queue;
+static StaticTask_t defense_output_task_storage;
+static StackType_t *defense_output_task_stack;
+static TaskHandle_t defense_output_task_handle;
+static atomic_uint defense_output_pending = ATOMIC_VAR_INIT(0U);
+static bool defense_output_failed_admission_token;
+/* Detector tables are large; keep them in PSRAM, not scarce internal DRAM. */
+static defense_core_t *defense_core_storage;
+
+static void defense_hook_enter(void *context)
+{
+    (void)context;
+    portENTER_CRITICAL(&defense_state_lock);
+}
+
+static void defense_hook_leave(void *context)
+{
+    (void)context;
+    portEXIT_CRITICAL(&defense_state_lock);
+}
+
+static bool defense_scan_snapshot(void *context,
+                                  wifi_shield_target_t (**targets),
+                                  size_t *count)
+{
+    (void)context;
+    if (targets == NULL || count == NULL || g_scan_results_mutex == NULL ||
+        xSemaphoreTake(g_scan_results_mutex,
+                       pdMS_TO_TICKS(DEFENSE_SCAN_TIMEOUT_MS)) != pdTRUE)
+        return false;
+    bool valid = g_scan_done && g_scan_records_valid && g_scan_count != 0U &&
+                 g_scan_count <= MAX_AP_CNT;
+    wifi_shield_target_t *snapshot = NULL;
+    size_t snapshot_count = valid ? g_scan_count : 0U;
+    if (valid) {
+        snapshot = heap_caps_calloc(snapshot_count, sizeof(*snapshot),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (snapshot != NULL) {
+            for (size_t i = 0; i < snapshot_count; ++i)
+                wifi_shield_copy_target(&snapshot[i], &g_scan_results[i]);
+        }
+    }
+    xSemaphoreGive(g_scan_results_mutex);
+    if (snapshot == NULL) return false;
+    *targets = snapshot;
+    *count = snapshot_count;
+    return true;
+}
+
+static void defense_scan_release(void *context, wifi_shield_target_t *targets,
+                                 size_t count)
+{
+    (void)context;
+    volatile uint8_t *bytes = (volatile uint8_t *)targets;
+    for (size_t i = 0; bytes != NULL && i < count * sizeof(*targets); ++i)
+        bytes[i] = 0U;
+    heap_caps_free(targets);
+}
+
+static uint64_t defense_monotonic_us(void *context)
+{
+    (void)context;
+    return (uint64_t)esp_timer_get_time();
+}
+
+static void defense_runtime_status_snapshot(
+    void *context, wifi_security_runtime_status_t *status)
+{
+    (void)context;
+    wifi_security_runtime_get_status(security_platform.runtime, status);
+}
+
+static bool defense_hop_channel(void *context, uint8_t channel)
+{
+    (void)context;
+    return channel != 0U &&
+        esp_wifi_set_channel(channel, (wifi_second_chan_t)0) == ESP_OK;
+}
+
+static wifi_security_session_result_t defense_runtime_start(
+    void *context, const wifi_shield_target_t *targets, size_t target_count,
+    const wifi_security_session_config_t *config)
+{
+    (void)context;
+    (void)targets;
+    (void)target_count;
+    return wifi_security_runtime_platform_start(config);
+}
+
+static bool defense_runtime_stop(void *context, uint32_t timeout_ms)
+{
+    (void)context;
+    return wifi_security_runtime_stop(timeout_ms);
+}
+
+static bool defense_output_write(void *context, const char *line, size_t length)
+{
+    (void)context;
+    if (line == NULL || length == 0U || length >= DEFENSE_LINE_MAX ||
+        defense_output_queue == NULL) return false;
+    defense_output_record_t record = {.length = (uint16_t)length};
+    memcpy(record.bytes, line, length);
+    atomic_fetch_add_explicit(&defense_output_pending, 1U,
+                              memory_order_acq_rel);
+    bool queued = xQueueSend(defense_output_queue, &record,
+        pdMS_TO_TICKS(DEFENSE_OUTPUT_TIMEOUT_MS)) == pdTRUE;
+    if (!queued) defense_output_failed_admission_token = true;
+    return queued;
+}
+
+static void defense_output_complete(void *context, bool accepted)
+{
+    (void)context;
+    if (accepted) {
+        if (defense_output_failed_admission_token) abort();
+        return;
+    }
+    if (defense_output_failed_admission_token) {
+        defense_output_failed_admission_token = false;
+        atomic_fetch_sub_explicit(&defense_output_pending, 1U,
+                                  memory_order_acq_rel);
+    }
+}
+
+static bool defense_output_idle(void *context)
+{
+    (void)context;
+    return atomic_load_explicit(&defense_output_pending,
+                                memory_order_acquire) == 0U;
+}
+
+static void defense_output_publisher(void *context)
+{
+    (void)context;
+    defense_output_record_t record;
+    for (;;) {
+        if (xQueueReceive(defense_output_queue, &record,
+                          pdMS_TO_TICKS(1000U)) != pdTRUE)
+            continue;
+        bool published = record.length != 0U &&
+            record.length < DEFENSE_LINE_MAX &&
+            uart_write_bytes(UART_NUM_0, record.bytes, record.length) ==
+                (int)record.length;
+        memset(&record, 0, sizeof(record));
+        if (!published) defense_report_output_failure();
+        atomic_fetch_sub_explicit(&defense_output_pending, 1U,
+                                  memory_order_acq_rel);
+    }
+}
+
+static bool defense_output_enter(void *context, uint32_t timeout_ms)
+{
+    (void)context;
+    if (defense_output_mutex == NULL) return false;
+    return xSemaphoreTake(defense_output_mutex,
+                          pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+}
+
+static void defense_output_leave(void *context)
+{
+    (void)context;
+    if (defense_output_mutex == NULL) abort();
+    if (xSemaphoreGive(defense_output_mutex) != pdTRUE) abort();
+}
+
+static const defense_runtime_hooks_t defense_runtime_hooks = {
+    .context = NULL,
+    .enter = defense_hook_enter,
+    .leave = defense_hook_leave,
+    .scan_snapshot = defense_scan_snapshot,
+    .scan_release = defense_scan_release,
+    .monotonic_us = defense_monotonic_us,
+    .status_snapshot = defense_runtime_status_snapshot,
+    .hop_channel = defense_hop_channel,
+    .start = defense_runtime_start,
+    .stop = defense_runtime_stop,
+};
+
+static const defense_output_hooks_t defense_output_hooks = {
+    .context = NULL,
+    .enter = defense_output_enter,
+    .leave = defense_output_leave,
+    .write = defense_output_write,
+    .complete = defense_output_complete,
+    .idle = defense_output_idle,
+};
+
 static portMUX_TYPE sae_guard_state_lock = portMUX_INITIALIZER_UNLOCKED;
 static StaticSemaphore_t sae_guard_output_mutex_storage;
 static SemaphoreHandle_t sae_guard_output_mutex = NULL;
@@ -6738,7 +6941,6 @@ static void sniffer_channel_task(void *pvParameters);
 static bool is_multicast_mac(const uint8_t *mac);
 // Deauth detector functions
 static int cmd_deauth_detector(int argc, char **argv);
-static int cmd_deauth_detector_v2(int argc, char **argv);
 static void deauth_detector_promiscuous_callback(void *buf, wifi_promiscuous_pkt_type_t type);
 static void deauth_detector_task(void *pvParameters);
 static void deauth_detector_channel_hop(void);
@@ -20069,7 +20271,7 @@ static const cli_hint_t k_cli_hints[] = {
     { "packet_monitor", " <channel>" },
     { "start_ap_locator", "" },
     { "deauth_detector", " [index1 index2 ... | --only index1 index2 ...]" },
-    { "deauth_detector_v2", " [index1 index2 ... | --only index1 index2 ...] [trace] [defence [pmkid-decoy]]" },
+    { "defense", " start [--only index1 index2 ...] [--active] | status | stop" },
     { "select_networks", " <index1> [index2] ..." },
     { "select_stations", " <MAC1> [MAC2] ..." },
     { "sniffer_debug", " <0|1>" },
@@ -24815,10 +25017,6 @@ watch_prepare_failed: ;
 
 static int cmd_deauth_detector(int argc, char **argv) {
     return cmd_deauth_detector_impl(argc, argv, false);
-}
-
-static int cmd_deauth_detector_v2(int argc, char **argv) {
-    return cmd_deauth_detector_impl(argc, argv, true);
 }
 
 typedef struct {
@@ -32277,33 +32475,15 @@ static void register_commands(void)
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&secret_cmd));
 
-    const esp_console_cmd_t wps_guard_cmd = {
-        .command = "wps_guard",
-        .help = "Passive WPS fragment forensics: start [--only indexes...] | status | stop",
-        .func = &wps_guard_command,
+    /* Unified passive defense monitor. Replaces the former wps_guard,
+     * sae_guard, wifi_trust, wifi_shield and deauth_detector_v2 command
+     * surfaces, which are consolidated onto one session here. */
+    const esp_console_cmd_t defense_cmd = {
+        .command = "defense",
+        .help = "Unified passive defense monitor: start [--only indexes...] [--active] | status | stop",
+        .func = &defense_command,
     };
-    ESP_ERROR_CHECK(esp_console_cmd_register(&wps_guard_cmd));
-
-    const esp_console_cmd_t sae_guard_cmd = {
-        .command = "sae_guard",
-        .help = "Passive SAE authentication forensics: start [--only indexes...] | status | stop",
-        .func = &sae_guard_command,
-    };
-    ESP_ERROR_CHECK(esp_console_cmd_register(&sae_guard_cmd));
-
-    const esp_console_cmd_t wifi_trust_cmd = {
-        .command = "wifi_trust",
-        .help = "Wi-Fi trust baseline: baseline capture/list/clear | monitor [--only indexes...] | status | stop",
-        .func = &wifi_trust_command,
-    };
-    ESP_ERROR_CHECK(esp_console_cmd_register(&wifi_trust_cmd));
-
-    const esp_console_cmd_t wifi_shield_cmd = {
-        .command = "wifi_shield",
-        .help = WIFI_SHIELD_HELP_TEXT,
-        .func = &wifi_shield_command,
-    };
-    ESP_ERROR_CHECK(esp_console_cmd_register(&wifi_shield_cmd));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&defense_cmd));
 
     const esp_console_cmd_t client_isolation_cmd = {
         .command = "client_isolation_audit",
@@ -32490,15 +32670,6 @@ static void register_commands(void)
         .argtable = NULL
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&deauth_detector_cmd));
-
-    const esp_console_cmd_t deauth_detector_v2_cmd = {
-        .command = "deauth_detector_v2",
-        .help = "V2 passive/trace monitor emitting deauth_v2 plus default forensic deauth/disassoc evidence; defence sends bounded decoy EAPOL only for fresh --only selected WPA2 BSSIDs; pmkid-decoy is experimental",
-        .hint = "[index1 index2 ... | --only index1 index2 ...] [trace] [defence [pmkid-decoy]]",
-        .func = &cmd_deauth_detector_v2,
-        .argtable = NULL
-    };
-    ESP_ERROR_CHECK(esp_console_cmd_register(&deauth_detector_v2_cmd));
 
     const esp_console_cmd_t select_cmd = {
         .command = "select_networks",
@@ -33437,6 +33608,15 @@ static bool init_feature_psram_storage(void)
         {.destination = &wps_guard_output_task_stack,
          .size = WPS_GUARD_OUTPUT_TASK_STACK_DEPTH * sizeof(*wps_guard_output_task_stack),
          .alignment = portBYTE_ALIGNMENT},
+        {.destination = &defense_output_queue_buffer,
+         .size = DEFENSE_OUTPUT_QUEUE_DEPTH * sizeof(defense_output_record_t),
+         .alignment = portBYTE_ALIGNMENT},
+        {.destination = &defense_output_task_stack,
+         .size = DEFENSE_OUTPUT_TASK_STACK_DEPTH * sizeof(*defense_output_task_stack),
+         .alignment = portBYTE_ALIGNMENT},
+        {.destination = &defense_core_storage,
+         .size = sizeof(*defense_core_storage),
+         .alignment = portBYTE_ALIGNMENT},
         {.destination = &sae_guard_output_queue_buffer,
          .size = SAE_GUARD_OUTPUT_QUEUE_DEPTH * sizeof(sae_guard_output_record_t),
          .alignment = portBYTE_ALIGNMENT},
@@ -33536,6 +33716,18 @@ void app_main(void) {
         WPS_GUARD_OUTPUT_TASK_STACK_DEPTH,
         NULL, 4, wps_guard_output_task_stack, &wps_guard_output_task_storage);
     assert(wps_guard_output_task_handle != NULL);
+    defense_output_mutex =
+        xSemaphoreCreateMutexStatic(&defense_output_mutex_storage);
+    assert(defense_output_mutex != NULL);
+    defense_output_queue = xQueueCreateStatic(
+        DEFENSE_OUTPUT_QUEUE_DEPTH, sizeof(defense_output_record_t),
+        defense_output_queue_buffer, &defense_output_queue_storage);
+    assert(defense_output_queue != NULL);
+    defense_output_task_handle = xTaskCreateStatic(defense_output_publisher,
+        "defense_out",
+        DEFENSE_OUTPUT_TASK_STACK_DEPTH,
+        NULL, 4, defense_output_task_stack, &defense_output_task_storage);
+    assert(defense_output_task_handle != NULL);
     sae_guard_output_mutex =
         xSemaphoreCreateMutexStatic(&sae_guard_output_mutex_storage);
     assert(sae_guard_output_mutex != NULL);
@@ -33739,6 +33931,9 @@ void app_main(void) {
     ESP_ERROR_CHECK(sae_guard_init(&sae_guard_runtime_hooks, &sae_guard_output_hooks) ?
                     ESP_OK : ESP_FAIL);
     ESP_ERROR_CHECK(wifi_trust_init(&wifi_trust_runtime_hooks, &wifi_trust_storage_hooks, &wifi_trust_output_hooks) ?
+                    ESP_OK : ESP_FAIL);
+    ESP_ERROR_CHECK(defense_init(&defense_runtime_hooks, &defense_output_hooks,
+                                 defense_core_storage) ?
                     ESP_OK : ESP_FAIL);
     client_isolation_command_init(&client_isolation_hooks);
     router_cve_storage_mutex = xSemaphoreCreateMutexStatic(

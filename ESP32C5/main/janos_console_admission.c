@@ -16,7 +16,7 @@ static bool equals(const char *value, const char *expected)
 static bool is_security_command(const char *command)
 {
     return equals(command, "wps_guard") || equals(command, "sae_guard") ||
-           equals(command, "wifi_trust");
+           equals(command, "wifi_trust") || equals(command, "defense");
 }
 
 static bool is_security_status(const char *command, const char *subcommand)
