@@ -1,0 +1,35 @@
+Wyniki testów
+
+#Co działa
+
+1) Deauth poprawnie się wykrywa (tu nie ma nic do poprawienia):
+[DEFENSE] ALERT SOURCE=deauth TYPE=deauth_flood BSSID=5C:A6:E6:83:F5:FB CH=10 SEVERITY=alert
+
+2) SAE Overflow bardzo ładnie wykrywa atak (tu nie ma nic do poprawienia):
+[DEFENSE] ALERT SOURCE=sae TYPE=sae_commit_flood BSSID=00:5F:67:AC:6B:36 CH=10 SEVERITY=warn
+
+#Co wymaga poprawy:
+
+1) Evil Twin się nie nie wykrywa poprawnie, widzi tylko serię deauth:
+[DEFENSE] ALERT SOURCE=deauth TYPE=deauth_flood BSSID=5C:A6:E6:83:F5:FB CH=10 SEVERITY=alert
+W ogóle nie pokazuje że jest bliźniacza sieć. 
+Powinien sprawdzać czy istnieje nowa niespodziewana sieć o nazwie takiej jak ta obserwowana (lub z pustym znakiem extra na końcu), ale bez zabezpieczeń. 
+
+2: Pobieranie PMKID nie jest wyłapywane, pixie dust nie jest wyłapywany - a oba powinny
+
+2a) PMKID Grab z RaspyJack, pokazuje tylko deuath:
+[DEFENSE] ALERT SOURCE=deauth TYPE=deauth_flood BSSID=C0:94:AD:2D:24:64 CH=3 SEVERITY=alert
+Pixie Dust z RaspyJacka się nie wykrywa w ogóle. 
+
+2b) WPS Pin z Wifit3 pokazuje tylko deauth:
+[DEFENSE] ALERT SOURCE=deauth TYPE=deauth_flood BSSID=C0:94:AD:2D:24:64 CH=3 SEVERITY=alert
+
+Pixie Dust z Wifit3 nie pokazuje nic mimo udanego ataku i pozyskania hasła.
+
+3) Wykrywanmie CSA działa, ale komenda defense nie sprawdza nic na kanale docelowym (czy tej sieci naprawdę tam nie ma):
+[DEFENSE] EVENT SOURCE=csa TYPE=csa_unverified BSSID=7E:38:83:E9:C3:FA CH=40 SEVERITY=warn LISTEN_MS=0 RX_DROPS=0
+
+Fix potrzebny:
+defense --only powinno ograniczać monitorowane BSSID, ale umożliwiać tymczasowe przełączenie na dozwolony regulacyjnie kanał wskazany przez CSA, nawet jeżeli nie znajduje się on na liście monitorowanych kanałów.
+
+4) Reboot nie działa podczas defense (a powinien).
